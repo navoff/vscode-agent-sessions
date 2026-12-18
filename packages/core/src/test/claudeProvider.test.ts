@@ -109,6 +109,80 @@ test("snapshot picks up an appended message", async () => {
   assert.equal((await p.snapshot())[0]!.updatedAt, T3);
 });
 
+const origin = { kind: "human" };
+const stamp = (t: number) => new Date(t).toISOString();
+
+test("snapshot tells when a human last sent a prompt, and nothing for a transcript without origins", async () => {
+  const claudeDir = await makeClaudeDir();
+  const file = join(claudeDir, "projects", "-w", "b.jsonl");
+  await writeFile(file, jsonl({ type: "user", message: { content: "go" }, origin, timestamp: stamp(T1) }) + jsonl({ type: "assistant", timestamp: stamp(T2) }));
+  const p = new ClaudeProvider({ claudeDir, listSessions: async () => sdk, isAlive: () => true });
+  const list = await p.snapshot();
+  assert.equal(list.find((s) => s.id === "b")!.lastPromptAt, T1);
+  // Session a is of a Claude Code that writes no origin: the field is absent, not undefined.
+  assert.ok(!("lastPromptAt" in list.find((s) => s.id === "a")!));
+  // A background task starts the next turn: the prompt stays the last one.
+  await appendFile(file, jsonl({ type: "user", message: { content: "<task-notification>" }, origin: { kind: "task-notification" }, timestamp: stamp(T3) }) + jsonl({ type: "assistant", timestamp: stamp(T3) }));
+  const b = (await p.snapshot()).find((s) => s.id === "b")!;
+  assert.deepEqual([b.updatedAt, b.lastPromptAt], [T3, T1]);
+});
+
+test("snapshot remembers a prompt that a long turn pushed out of the tail", async () => {
+  const claudeDir = await makeClaudeDir();
+  const file = join(claudeDir, "projects", "-w", "a.jsonl");
+  const p = new ClaudeProvider({ claudeDir, listSessions: async () => [{ sessionId: "a", summary: "s", lastModified: 1 }], isAlive: () => true });
+  const only = async () => (await p.snapshot())[0]!;
+  assert.equal((await only()).lastPromptAt, undefined);
+  await appendFile(file, jsonl({ type: "user", message: { content: "go" }, origin, timestamp: stamp(T2) }));
+  assert.equal((await only()).lastPromptAt, T2);
+  const output = jsonl({ type: "attachment", blob: "x".repeat(300 * 1024) });
+  await appendFile(file, output + output + jsonl({ type: "assistant", timestamp: stamp(T3) }));
+  const later = await only();
+  assert.deepEqual([later.updatedAt, later.lastPromptAt], [T3, T2]);
+  // The next prompt is the last one.
+  const T4 = T3 + 60_000;
+  await appendFile(file, jsonl({ type: "user", message: { content: "more" }, origin, timestamp: stamp(T4) }));
+  assert.equal((await only()).lastPromptAt, T4);
+});
+
+test("a provider that starts later searches the transcript back for the prompt of a live or recent session", async () => {
+  const claudeDir = await makeClaudeDir();
+  const output = jsonl({ type: "attachment", blob: "x".repeat(300 * 1024) });
+  const longTurn = jsonl({ type: "user", message: { content: "go" }, origin, timestamp: stamp(T1) }) + output + output + jsonl({ type: "assistant", timestamp: stamp(T2) });
+  // Session a has a process; b and c have none.
+  for (const id of ["a", "b", "c"]) await writeFile(join(claudeDir, "projects", "-w", `${id}.jsonl`), longTurn);
+  const list = ["a", "b", "c"].map((sessionId) => ({ sessionId, summary: "s", lastModified: 1 }));
+  const day = 24 * 60 * 60 * 1000;
+  const prompts = async (now: number) => {
+    const p = new ClaudeProvider({ claudeDir, listSessions: async () => list, isAlive: () => true, now: () => now });
+    const first = (await p.snapshot()).map((s) => s.lastPromptAt);
+    assert.deepEqual((await p.snapshot()).map((s) => s.lastPromptAt), first);
+    return first;
+  };
+  // Long after the work, only the session that still runs can announce a turn.
+  assert.deepEqual(await prompts(T2 + 30 * day), [T1, undefined, undefined]);
+  assert.deepEqual(await prompts(T2 + day), [T1, T1, T1]);
+  // Not found once is not looked for again, until a prompt is written.
+  await writeFile(join(claudeDir, "projects", "-w", "a.jsonl"), jsonl({ type: "user", timestamp: stamp(T1) }) + output + output + jsonl({ type: "assistant", timestamp: stamp(T2) }));
+  const p = new ClaudeProvider({ claudeDir, listSessions: async () => list.slice(0, 1), isAlive: () => true });
+  assert.equal((await p.snapshot())[0]!.lastPromptAt, undefined);
+  await appendFile(join(claudeDir, "projects", "-w", "a.jsonl"), jsonl({ type: "assistant", timestamp: stamp(T3) }));
+  assert.equal((await p.snapshot())[0]!.lastPromptAt, undefined);
+  await appendFile(join(claudeDir, "projects", "-w", "a.jsonl"), jsonl({ type: "user", message: { content: "more" }, origin, timestamp: stamp(T3) }));
+  assert.equal((await p.snapshot())[0]!.lastPromptAt, T3);
+});
+
+test("snapshot finds a prompt larger than the tail when it is appended", async () => {
+  const claudeDir = await makeClaudeDir();
+  const file = join(claudeDir, "projects", "-w", "a.jsonl");
+  const p = new ClaudeProvider({ claudeDir, listSessions: async () => [{ sessionId: "a", summary: "s", lastModified: 1 }], isAlive: () => true });
+  await p.snapshot();
+  const picture = [{ type: "image", source: { type: "base64", data: "A".repeat(700 * 1024) } }, { type: "text", text: "what is this" }];
+  await appendFile(file, jsonl({ type: "user", message: { content: picture }, origin, timestamp: stamp(T3) }));
+  const got = (await p.snapshot())[0]!;
+  assert.deepEqual([got.updatedAt, got.lastPromptAt], [T3, T3]);
+});
+
 test("snapshot logs and rethrows an SDK failure", async () => {
   const claudeDir = await makeClaudeDir();
   const logs: string[] = [];

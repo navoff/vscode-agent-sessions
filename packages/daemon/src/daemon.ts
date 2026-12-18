@@ -28,6 +28,7 @@ export function sameSession(a: SessionInfo, b: SessionInfo): boolean {
     a.cwd === b.cwd &&
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
+    a.lastPromptAt === b.lastPromptAt &&
     a.status === b.status &&
     a.client === b.client &&
     a.live?.pid === b.live?.pid &&

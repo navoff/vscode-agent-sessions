@@ -10,13 +10,14 @@ import { join } from "node:path";
 import type { offerReloadAndDelete, openSession, startNewSession } from "../commands.js";
 
 interface WindowStub { pid: number; workspaceFile?: string; folders: string[]; updatedAt: number }
-const deps = (bound: Record<string, string> = {}, windows: WindowStub[] = [], pending: string[] = []) =>
+const deps = (bound: Record<string, string> = {}, windows: WindowStub[] = [], pending: string[] = [], onActivate: () => void = () => {}) =>
   ({
     store: { markRead() {} },
     refresh() {},
     codexTabs: { tabOf: (id: string) => bound[id] },
     pendingOpen: async (_machineId: string, session: { id: string }) => { pending.push(session.id); },
     windowFor: async (cwd: string) => windows.find((w) => w.folders[0] === cwd),
+    activateApp: async () => onActivate(),
     log: { appendLine() {} },
   }) as unknown as Parameters<typeof openSession>[0];
 const codexSession = (id: string, cwd = "/tmp") => ({ agent: "codex" as const, id, title: "Example", cwd, createdAt: 1, updatedAt: 2, status: "idle" as const });
@@ -215,6 +216,36 @@ test("opening a Codex session from the tree of this window does not hand it over
   await open(deps({}, [owner], pending), "local", codexSession(ID, sessionFolder));
   assert.deepEqual(pending, []);
   assert.deepEqual(ids(calls), ["vscode.openWith"]);
+});
+
+test("a tray click makes VS Code the active application before this window is focused", async () => {
+  const { open, calls } = commands("panel", undefined, undefined, undefined, [], [sessionFolder]);
+  await open(deps({}, [], [], () => calls.push({ id: "activateApp", args: [] })), "local", codexSession(ID, sessionFolder), tray);
+  assert.deepEqual(ids(calls), ["activateApp", "vscode.openFolder", "vscode.openWith"]);
+});
+
+test("a tray click handed over makes VS Code active once the session is recorded, before the other window is focused", async () => {
+  const pending: string[] = [];
+  const recorded: string[][] = [];
+  const { open, calls } = commands("panel", undefined, undefined, undefined, [], [otherFolder]);
+  const owner = { pid: 1, folders: [sessionFolder], updatedAt: 1 };
+  const onActivate = () => {
+    recorded.push([...pending]);
+    calls.push({ id: "activateApp", args: [] });
+  };
+  await open(deps({}, [owner], pending, onActivate), "local", codexSession(ID, sessionFolder), tray);
+  assert.deepEqual(recorded, [[ID]]);
+  assert.deepEqual(ids(calls), ["activateApp", "vscode.openFolder"]);
+});
+
+test("opening a session from the tree leaves the application alone: VS Code is in front already", async () => {
+  let activations = 0;
+  const owner = { pid: 1, folders: [sessionFolder], updatedAt: 1 };
+  for (const folders of [[sessionFolder], [otherFolder]]) {
+    const { open } = commands("panel", undefined, undefined, undefined, [], folders);
+    await open(deps({}, [owner], [], () => { activations++; }), "local", codexSession(ID, sessionFolder));
+  }
+  assert.equal(activations, 0);
 });
 
 function holdDeps(remembered: string[][], running: string[] = []) {

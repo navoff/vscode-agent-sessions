@@ -17,6 +17,12 @@ export interface SessionInfo {
   cwd: string;
   createdAt: number;
   updatedAt: number;
+  /**
+   * When a human last sent the session a prompt, in the clock of updatedAt;
+   * absent when it cannot be told. A turn started by anything else (a
+   * finished background task, another agent) does not move it.
+   */
+  lastPromptAt?: number;
   status: SessionStatus;
   /** Who runs the session now, or ran it last; absent when it cannot be told. */
   client?: SessionClient;

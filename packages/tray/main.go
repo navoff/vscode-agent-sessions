@@ -5,10 +5,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"syscall"
@@ -48,14 +50,19 @@ func checkPrivateDir(dir string) error {
 	return nil
 }
 
+// privateDir creates dir when it is missing and checks that it is ours
+// alone. The socket, its lock and the log all live in it.
+func privateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return checkPrivateDir(dir)
+}
+
 // listen takes the socket, removing a stale file; a socket that answers
 // belongs to a running helper.
 func listen(path string) (net.Listener, error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	if err := checkPrivateDir(dir); err != nil {
+	if err := privateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	// The lock is held for the helper's lifetime, so two helpers starting at
@@ -88,6 +95,7 @@ func listen(path string) (net.Listener, error) {
 // window is the connection of one local VS Code window.
 type window struct {
 	conn    net.Conn
+	id      int        // tells the windows apart in the log
 	actions bool       // it said it takes Action lines; guarded by app.mu
 	mu      sync.Mutex // one line at a time
 }
@@ -107,11 +115,19 @@ type app struct {
 	cli      string // VS Code CLI used to open URIs; empty means xdg-open
 	sessions []Session
 	clients  int
+	lastID   int       // of the windows connected so far
 	windows  []*window // those that take clicks, the one heard from last first
 	idle     *time.Timer
-	notify   *notifier
+	notify   notifier // nil when the system has no notification service
 	openURI  func(cli, uri string)
+	quit     func()     // ends the tray loop, and with it the helper
 	renderMu sync.Mutex // serializes render: the menu rebuild is not atomic
+}
+
+// exit ends the helper and says why in the log.
+func (a *app) exit(reason string) {
+	logf("exiting: %s", reason)
+	a.quit()
 }
 
 func (a *app) serve(ln net.Listener) {
@@ -122,27 +138,37 @@ func (a *app) serve(ln net.Listener) {
 		}
 		a.mu.Lock()
 		a.clients++
+		a.lastID++
+		w := &window{conn: c, id: a.lastID}
+		clients := a.clients
 		if a.idle != nil {
 			a.idle.Stop()
 			a.idle = nil
 		}
 		a.mu.Unlock()
-		go a.handle(c)
+		logf("window %d connected, %d in all", w.id, clients)
+		go a.handle(w)
 	}
 }
 
-func (a *app) handle(c net.Conn) {
-	w := &window{conn: c}
+func (a *app) handle(w *window) {
+	c := w.conn
 	defer func() {
 		c.Close()
 		a.mu.Lock()
 		a.windows = slices.DeleteFunc(a.windows, func(x *window) bool { return x == w })
 		a.clients--
+		clients := a.clients
 		if a.clients == 0 {
-			a.idle = time.AfterFunc(idleExitDelay, systray.Quit)
+			a.idle = time.AfterFunc(idleExitDelay, func() { a.exit("no window is connected") })
 		}
 		a.mu.Unlock()
+		logf("window %d disconnected, %d left", w.id, clients)
 	}()
+	// A window of an older extension does not know the line and logs it.
+	if err := w.send(encodeHello(buildNumber(), buildCommit)); err != nil {
+		logf("greeting window %d: %v", w.id, err)
+	}
 	sc := bufio.NewScanner(c)
 	sc.Buffer(make([]byte, 64*1024), maxLineBytes)
 	for sc.Scan() {
@@ -156,11 +182,16 @@ func (a *app) handle(c net.Conn) {
 		case "state":
 			a.setState(m.Scheme, m.Cli, m.Sessions)
 		case "notify":
-			a.showNotification(m)
+			a.showNotification(w, m)
+		case "quit":
+			// The connections are left to the exit of the process: a window
+			// that waits for its socket to close before it starts the newer
+			// helper then knows that the socket lock is free as well.
+			a.exit(fmt.Sprintf("window %d brings a newer helper", w.id))
 		}
 	}
 	if err := sc.Err(); err != nil {
-		logf("client connection: %v", err)
+		logf("window %d: %v", w.id, err)
 	}
 }
 
@@ -194,10 +225,12 @@ func (a *app) act(act Action, uri string) {
 	for _, w := range windows {
 		err := w.send(line)
 		if err == nil {
+			logf("click %q: handed to window %d", act.Type, w.id)
 			return
 		}
-		logf("handing %s to a window: %v", act.Type, err)
+		logf("click %q: window %d did not take it: %v", act.Type, w.id, err)
 	}
+	logf("click %q: no window takes it, opening %s", act.Type, uri)
 	a.openURI(cli, uri)
 }
 
@@ -228,22 +261,38 @@ func (a *app) setState(scheme, cli string, sessions []Session) {
 	}
 }
 
-func (a *app) showNotification(m Message) {
-	if a.notify == nil {
-		logf("no notification service, dropping %q", m.Title)
-		return
-	}
+// showNotification shows what window w asked for and, when the request has
+// an ID, tells w how it went: on a refusal the window shows its own message.
+func (a *app) showNotification(w *window, m Message) {
 	a.mu.Lock()
 	scheme := a.scheme
 	a.mu.Unlock()
 	// A summary of several sessions has none; its click shows the view.
-	act, uri := Action{Type: "show"}, showURI(scheme)
+	c := click{Action: Action{Type: "show"}, URI: showURI(scheme)}
+	var session *SessionRef
 	if m.Session != nil {
-		act, uri = Action{Type: "open", Session: refOf(*m.Session)}, sessionURI(scheme, *m.Session)
+		session = refOf(*m.Session)
+		c = click{Action: Action{Type: "open", Session: session}, URI: sessionURI(scheme, *m.Session)}
 	}
-	if err := a.notify.show(m.Title, m.Body, m.Icon, func() { a.act(act, uri) }, desktopEntry(scheme)); err != nil {
-		logf("notify: %v", err)
+	done := func(err error) {
+		if err != nil {
+			logf("notification %q of window %d not shown: %v", m.Title, w.id, err)
+		} else {
+			logf("notification %q of window %d shown", m.Title, w.id)
+		}
+		// A window of an older extension sends no ID and waits for no answer.
+		if m.ID == "" {
+			return
+		}
+		if sendErr := w.send(encodeShown(m.ID, err)); sendErr != nil {
+			logf("answering window %d: %v", w.id, sendErr)
+		}
 	}
+	if a.notify == nil {
+		done(errNoNotifier)
+		return
+	}
+	a.notify.show(notification{title: m.Title, body: m.Body, icon: m.Icon, entry: desktopEntry(scheme), session: session, click: c}, done)
 }
 
 // render rebuilds the icon, tooltip and menu from the current state. Menu
@@ -257,7 +306,7 @@ func (a *app) render() {
 	sessions := append([]Session(nil), a.sessions...)
 	a.mu.Unlock()
 
-	systray.SetIcon(iconPNG(len(sessions) > 0))
+	setTrayIcon(len(sessions))
 	systray.SetTooltip(tooltip(len(sessions)))
 	systray.ResetMenu()
 	shown, more := menuSessions(sessions)
@@ -289,7 +338,7 @@ func (a *app) render() {
 // addSessionMenu adds session s as a submenu: "Open" opens it in VS Code,
 // "Mark as read" clears it without opening.
 func (a *app) addSessionMenu(scheme string, s Session) {
-	item := systray.AddMenuItem(menuLabel(s), s.Title)
+	item := systray.AddMenuItem(menuLabel(s, menuMnemonics), s.Title)
 	if icon := agentIcon(s.Agent); icon != nil {
 		item.SetIcon(icon)
 	}
@@ -316,35 +365,75 @@ func (a *app) onReady() {
 }
 
 func main() {
-	log.SetFlags(0)
-	log.SetPrefix("agent-sessions-tray: ")
-	socketPath := flag.String("socket", "", "unix socket to listen on")
-	flag.Parse()
-	if *socketPath == "" {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	socketFlag := flag.String("socket", "", "unix socket to listen on")
+	_ = flag.CommandLine.Parse(launchArgs(os.Args[1:]))
+	socketPath := *socketFlag
+	if socketPath == "" {
+		home, _ := os.UserHomeDir()
+		socketPath = defaultSocketPath(runtime.GOOS, home)
+	}
+	if socketPath == "" {
 		fmt.Fprintln(os.Stderr, "usage: agent-sessions-tray --socket PATH")
 		os.Exit(2)
 	}
-	ln, err := listen(*socketPath)
+	dir := filepath.Dir(socketPath)
+	if err := privateDir(dir); err != nil {
+		log.Fatal(err)
+	}
+	// The window that starts the helper drops its output, and macOS starts it
+	// with none, so the log file is the only record of what went wrong.
+	logPath := filepath.Join(dir, logName)
+	logFile, err := openLog(logPath)
+	if err == nil {
+		// The file first: a write to a closed stderr would end the chain.
+		log.SetOutput(io.MultiWriter(logFile, os.Stderr))
+	} else {
+		logf("no log file: %v", err)
+	}
+	ln, err := listen(socketPath)
 	if errors.Is(err, errBusy) {
+		logf("another helper owns %s, leaving it to that one", socketPath)
 		os.Exit(0)
 	}
 	if err != nil {
 		log.Fatal(err)
 	}
-	a := &app{scheme: "vscode", openURI: openURI}
-	if n, err := newNotifier(); err == nil {
+	// Only now, as the owner of the socket: the helper that owns it writes
+	// to the same file.
+	if logFile != nil {
+		if err := trimLog(logPath, maxLogBytes); err != nil {
+			logf("trimming %s: %v", logPath, err)
+		}
+	}
+	exe, _ := os.Executable()
+	logf("%s", startupLine(osVersion(), exe, socketPath))
+	for _, line := range platformLines() {
+		logf("%s", line)
+	}
+	a := &app{scheme: "vscode", openURI: openURI, quit: systray.Quit}
+	// On macOS this installs the delegate that takes the click on a
+	// notification, which has to be there before the application loop
+	// starts: the click that started the helper is delivered right then.
+	if n, err := newNotifier(func(c click) { a.act(c.Action, c.URI) }); err == nil {
 		a.notify = n
 	} else {
 		logf("notifications unavailable: %v", err)
 	}
 	// Nobody connected: the window that started us gave up.
-	a.idle = time.AfterFunc(startupTimeout, systray.Quit)
+	a.idle = time.AfterFunc(startupTimeout, func() { a.exit("no window connected") })
 	go a.serve(ln)
-	systray.Run(a.onReady, func() {
-		ln.Close()
-		_ = os.Remove(*socketPath)
-		if a.notify != nil {
-			a.notify.close()
-		}
-	})
+	var cleanup sync.Once
+	stop := func() {
+		cleanup.Do(func() {
+			ln.Close()
+			_ = os.Remove(socketPath)
+			if a.notify != nil {
+				a.notify.close()
+			}
+		})
+	}
+	// The tray loop runs stop on Linux; on macOS it returns without.
+	systray.Run(a.onReady, stop)
+	stop()
 }

@@ -52,7 +52,22 @@ export class SessionStore {
     this.marks.setLastSeen(markKey(machineId, session), now);
   }
 
-  /** Marks a session unread; the user did it on purpose, so it is not announced. */
+  /**
+   * Whether looking at the session has something to record: it is unread, or
+   * the user was told about it and has not read it since. The second holds
+   * for a session at work again as well, which is not unread: left
+   * unrecorded, its next finished turn would not be announced. A prompt the
+   * user sent meanwhile changes nothing here: recording the look does no
+   * harm, and the marks alone say what was read.
+   */
+  awaitsRead(row: SessionRow): boolean {
+    return row.unread || this.marks.announcedUnseen(markKey(row.machineId, row.session));
+  }
+
+  /**
+   * Marks a session unread; the user did it on purpose, so it is not
+   * announced, also after more turns, until it is read or sent a prompt.
+   */
   markUnread(machineId: string, session: SessionInfo): void {
     const key = markKey(machineId, session);
     this.marks.setLastSeen(key, session.updatedAt - 1);

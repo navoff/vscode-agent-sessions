@@ -31,26 +31,43 @@ func fillCircle(img *image.NRGBA, cx, cy, r int, c color.Color) {
 	}
 }
 
-// iconPNG draws the monitor of the view icon; with dot, a green dot sits on
-// its top right corner, like the unread dot of a session.
-func iconPNG(dot bool) []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, iconSize, iconSize))
+// drawIcon draws the monitor of the view icon, scale times the 22 px grid,
+// in stroke; with dot, a green dot sits on its top right corner, like the
+// unread dot of a session.
+func drawIcon(scale int, stroke color.Color, dot bool) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, iconSize*scale, iconSize*scale))
+	rect := func(x0, y0, x1, y1 int, c color.Color) {
+		fillRect(img, x0*scale, y0*scale, x1*scale, y1*scale, c)
+	}
 	// screen: outer 2 px frame
-	fillRect(img, 2, 4, 20, 16, strokeColor)
-	fillRect(img, 4, 6, 18, 14, color.Transparent)
+	rect(2, 4, 20, 16, stroke)
+	rect(4, 6, 18, 14, color.Transparent)
 	// two text lines
-	fillRect(img, 6, 8, 11, 9, strokeColor)
-	fillRect(img, 6, 11, 14, 12, strokeColor)
+	rect(6, 8, 11, 9, stroke)
+	rect(6, 11, 14, 12, stroke)
 	// stand
-	fillRect(img, 10, 16, 12, 19, strokeColor)
-	fillRect(img, 6, 19, 16, 21, strokeColor)
+	rect(10, 16, 12, 19, stroke)
+	rect(6, 19, 16, 21, stroke)
 	if dot {
-		fillCircle(img, 17, 5, 5, dotEdge)
-		fillCircle(img, 17, 5, 4, dotColor)
+		fillCircle(img, 17*scale, 5*scale, 5*scale, dotEdge)
+		fillCircle(img, 17*scale, 5*scale, 4*scale, dotColor)
 	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		panic(err)
 	}
 	return buf.Bytes()
+}
+
+// iconPNG is the icon of a tray that shows it as drawn: light strokes for a
+// dark panel, with the dot while sessions wait.
+func iconPNG(dot bool) []byte {
+	return drawIcon(1, strokeColor, dot)
+}
+
+// templateIconPNG is the icon as a macOS template image: black on
+// transparent, of which the system uses only the shape. It is drawn at twice
+// the size, for a display with two pixels to a point.
+func templateIconPNG() []byte {
+	return drawIcon(2, color.Black, false)
 }

@@ -69,6 +69,32 @@ test("snapshot picks up appended events and falls back to the first prompt", asy
   assert.equal((await p.snapshot())[0].status, "running");
 });
 
+const stampedEvent = (timestamp: string, type: string, payload: Record<string, unknown> = {}) => JSON.stringify({ timestamp, type: "event_msg", payload: { type, ...payload } });
+const userItem = (timestamp: string) => stampedEvent(timestamp, "item_completed", { item: { type: "UserMessage", id: "i1", client_id: "c1", content: [{ type: "text", text: "do it" }] } });
+
+test("snapshot tells when the user last sent a message and remembers it through a long turn", async () => {
+  const dir = await makeCodexDir();
+  const p = new CodexProvider({ codexDir: dir });
+  const only = async () => (await p.snapshot())[0];
+  // The rollout of makeCodexDir is of a Codex that writes no items: the field is absent.
+  assert.ok(!("lastPromptAt" in (await only())));
+  const file = join(dir, "sessions", "2026", "09", "28", "rollout-2026-09-28T11-01-41-u1.jsonl");
+  const sent = "2026-09-28T12:00:00.100Z";
+  await appendFile(file, [stampedEvent("2026-09-28T12:00:00.000Z", "task_started"), userItem(sent)].join("\n") + "\n");
+  assert.equal((await only()).lastPromptAt, Date.parse(sent));
+  // The turn writes much and ends; the thread is opened again, which records its folder at the end.
+  const output = Array.from({ length: 200 }, () => JSON.stringify({ type: "response_item", payload: { type: "reasoning", text: "x".repeat(600) } }));
+  const end = [...output, stampedEvent("2026-09-28T12:05:00.000Z", "task_complete"), stampedEvent("2026-09-28T12:06:00.000Z", "thread_settings_applied", { thread_settings: { cwd: "/w" } })];
+  await appendFile(file, end.join("\n") + "\n");
+  const later = await only();
+  assert.deepEqual([later.updatedAt, later.lastPromptAt, later.status], [Date.parse("2026-09-28T12:05:00.000Z"), Date.parse(sent), "idle"]);
+  // Another provider reads only as far back as it has to, and does not reach the message.
+  assert.ok(!("lastPromptAt" in (await new CodexProvider({ codexDir: dir }).snapshot())[0]));
+  const next = "2026-09-28T13:00:00.100Z";
+  await appendFile(file, [stampedEvent("2026-09-28T13:00:00.000Z", "task_started"), userItem(next)].join("\n") + "\n");
+  assert.equal((await only()).lastPromptAt, Date.parse(next));
+});
+
 async function makeDuplicateIdDir(): Promise<{ dir: string; newerFile: string }> {
   const dir = await mkdtemp(join(tmpdir(), "codex-dup-"));
   const day27 = join(dir, "sessions", "2026", "09", "27");

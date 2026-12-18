@@ -24,8 +24,9 @@ import { attentionBadge, attentionRows, attentionSnapshot, AttentionTracker, bur
 import { markKey } from "./state/marks.js";
 import { CLAIM_MAX_AGE_MS, claimNotification, pruneNotifyClaims } from "./tray/notifyClaim.js";
 import { handleRequest, registerUriHandler, type UriHandlerDeps } from "./tray/uriHandler.js";
-import { TrayClient, trayBinaryPath, traySocketPath, vscodeCliPath } from "./tray/trayClient.js";
+import { DARWIN_SPAWN_WAIT_MS, parseTrayBuild, TrayClient, trayBinaryPath, trayBuildPath, trayLogPath, trayPlatform, traySocketPath, vscodeCliPath, type TrayDelivery, type TrayNotification } from "./tray/trayClient.js";
 import { nodeTrayIo } from "./tray/trayIo.js";
+import { appActivation, appActivator } from "./tray/appActivation.js";
 import { SessionStore, type SessionRow } from "./state/sessionStore.js";
 import { parentPid } from "./state/processParent.js";
 import { CodexTabTracker } from "./state/codexTabs.js";
@@ -103,12 +104,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   pruneNotifyClaims(claimsDir, Date.now(), CLAIM_MAX_AGE_MS).catch((err) => appendLog(`[attention] pruning old notification claims failed: ${String(err)}`));
   let trayBinary = trayBinaryPath(context.extensionPath, process.platform, process.arch);
   if (trayBinary !== undefined && !existsSync(trayBinary)) {
-    appendLog("[tray] tray helper binary missing, built without Go?");
+    appendLog(process.platform === "darwin" ? "[tray] this build of the extension has no tray helper for macOS (it is built on macOS only)" : "[tray] tray helper binary missing, built without Go?");
     trayBinary = undefined;
   }
+  // When the helper of this extension was built; a running one that is older is replaced.
+  let trayBuild: number | undefined;
+  if (trayBinary !== undefined) {
+    try {
+      trayBuild = parseTrayBuild(await readFile(trayBuildPath(context.extensionPath, process.platform), "utf8"))?.build;
+    } catch {
+      // a build that did not record it: a running helper is never replaced
+    }
+  }
+  const traySocket = traySocketPath(process.env, homedir(), process.platform);
   const tray = new TrayClient({
-    socketPath: traySocketPath(process.env, homedir()),
+    socketPath: traySocket,
     binaryPath: trayBinary,
+    ownBuild: trayBuild,
+    spawnWaitMs: process.platform === "darwin" ? DARWIN_SPAWN_WAIT_MS : undefined,
     ...nodeTrayIo(join(context.globalStorageUri.fsPath, "tray"), appendLog),
     log: appendLog,
     onAction: (req) => handleRequest(req, requestDeps),
@@ -204,7 +217,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // other windows.
   const currentAttention = () => attentionRows(new Map(store.machineIds().map((id) => [id, store.rows(id)])), (m, cwd) => store.isProjectHidden(m, cwd));
   // The helper lives on this machine's desktop: a remote window would start it on the remote host.
-  const trayWanted = () => process.platform === "linux" && vscode.env.remoteName === undefined && cfg().get<boolean>("tray", true);
+  const trayWanted = () => trayPlatform(process.platform) && vscode.env.remoteName === undefined && cfg().get<boolean>("tray", true);
   let attentionBefore = new Map<string, number>();
   const showAttention = async (rows: SessionRow[]): Promise<void> => {
     treeView.badge = attentionBadge(rows.length);
@@ -219,18 +232,61 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       });
     }
   };
-  const showSessionNotification = (r: SessionRow) => {
+  // Hands a notification to the tray helper and waits for its word on it.
+  // Not ok: the system did not show it, and the caller shows a VS Code
+  // message, as it does without a helper.
+  let deniedHintLogged = false;
+  const notifyThroughTray = async (n: TrayNotification): Promise<TrayDelivery> => {
+    const delivery = await tray.deliver(n);
+    if (delivery.ok || delivery.why === "no-helper") return delivery;
+    appendLog(`[tray] notification "${n.title}" not shown by the system (${delivery.why === "refused" ? (delivery.error ?? delivery.reason ?? "refused") : "the helper did not answer"}); showing a VS Code message instead`);
+    // Told once per window: the setting is the user's choice, and every notification runs into it.
+    if (delivery.why === "refused" && delivery.reason === "denied" && process.platform === "darwin" && !deniedHintLogged) {
+      deniedHintLogged = true;
+      appendLog("[tray] macOS does not let Agent Sessions show notifications. To turn them on: System Settings > Notifications > Agent Sessions > Allow notifications.");
+    }
+    return delivery;
+  };
+  const showSessionNotification = async (r: SessionRow): Promise<void> => {
     const where = `${machineName(r.machineId)} · ${r.session.cwd}`;
-    if (tray.notify({ title: r.session.title, body: where, session: { machine: r.machineId, agent: r.session.agent, id: r.session.id }, icon: agentIconPath(r.session.agent) })) return;
+    if ((await notifyThroughTray({ title: r.session.title, body: where, session: { machine: r.machineId, agent: r.session.agent, id: r.session.id }, icon: agentIconPath(r.session.agent) })).ok) return;
     void vscode.window.showInformationMessage(toastText(r.session.title, where), "Open").then((pick) => {
       if (pick === "Open") void openSession(sessionDeps, r.machineId, r.session);
     });
   };
-  const showSummaryNotification = (count: number) => {
-    if (tray.notify({ title: burstTitle(count), body: "" })) return;
+  const showSummaryNotification = async (count: number): Promise<void> => {
+    if ((await notifyThroughTray({ title: burstTitle(count), body: "" })).ok) return;
     void vscode.window.showInformationMessage(`Agent Sessions: ${burstTitle(count)}`, "Show").then((pick) => {
       if (pick === "Show") void vscode.commands.executeCommand("agentSessions.view.focus");
     });
+  };
+  // "Send Test Notification": the way of a real notification, with every
+  // step written to the output, to tell what the system does with them.
+  const sendTestNotification = async (): Promise<void> => {
+    log.show(true);
+    const title = "Agent Sessions test notification";
+    appendLog(`[tray] test notification: sending "${title}"`);
+    if (!trayPlatform(process.platform)) appendLog(`[tray] test notification: there is no tray helper for ${process.platform}`);
+    else if (vscode.env.remoteName !== undefined) appendLog("[tray] test notification: this is a remote window, the tray helper is used only in local windows");
+    else if (!cfg().get<boolean>("tray", true)) appendLog("[tray] test notification: the agentSessions.tray setting is off, so there is no tray helper");
+    else if (trayBinary === undefined) appendLog("[tray] test notification: this build of the extension has no tray helper for this platform");
+    // Connects to the helper, starting it when none runs, as a refresh of
+    // the list does, but without waiting out the pause after a failed attempt.
+    const trayOn = trayWanted();
+    tray.setEnabled(trayOn);
+    if (trayOn) await tray.retry();
+    const delivery = await notifyThroughTray({ title, body: "A click on it shows the Agent Sessions view." });
+    if (delivery.ok) {
+      appendLog(delivery.confirmed ? "[tray] test notification: the system took it from the tray helper" : "[tray] test notification: handed to a tray helper of an older version, which does not say whether the system showed it");
+    } else {
+      if (delivery.why === "no-helper") appendLog("[tray] test notification: no tray helper is connected; showing a VS Code message instead");
+      void vscode.window.showInformationMessage(`Agent Sessions: ${title}`, "Show").then((pick) => {
+        if (pick === "Show") void vscode.commands.executeCommand("agentSessions.view.focus");
+      });
+    }
+    const helper = tray.helperBuild;
+    if (helper) appendLog(`[tray] test notification: helper build ${helper.build} (${helper.commit || "unknown commit"}), this extension brings build ${trayBuild ?? "unknown"}`);
+    appendLog(`[tray] test notification: the log of the tray helper is ${trayLogPath(traySocket)}`);
   };
   // A failed claim (not "taken by another window") announces anyway: a
   // duplicate is better than silence.
@@ -250,8 +306,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const fresh = candidates.filter((_, i) => won[i]);
     if (disposed) return;
     const plan = notificationPlan(fresh);
-    if (plan.kind === "summary") showSummaryNotification(plan.count);
-    else plan.rows.forEach(showSessionNotification);
+    if (plan.kind === "summary") await showSummaryNotification(plan.count);
+    else await Promise.all(plan.rows.map(showSessionNotification));
   };
   let notifyTimer: ReturnType<typeof setTimeout> | undefined;
   const updateAttention = async (): Promise<void> => {
@@ -281,8 +337,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   // A session whose tab is in front of the user in this focused window is
   // being read, so activity that arrives meanwhile, or that the user comes
-  // back to, does not leave it unread. Agent views outside the editor area
-  // (the Claude Code and Codex sidebars) are not tabs and are not seen here.
+  // back to, does not leave it unread. A session at work counts too when the
+  // user was told about it and has not read it since: its next finished turn
+  // is announced only once it is read or sent a prompt (see
+  // AttentionTracker.toNotify). Agent views outside the editor area (the
+  // Claude Code and Codex sidebars) are not tabs and are not seen here.
   const activeAgentTab = (): AgentTab | undefined => {
     if (!vscode.window.state.focused) return undefined;
     const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
@@ -341,9 +400,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const tab = activeAgentTab();
     if (!tab) return;
     const rows = store.rows(LOCAL_ID);
-    if (!rows.some((r) => r.unread && r.session.agent === tab.agent)) return;
+    // Mostly nothing waits to be read, and telling which Claude session a tab shows is costly.
+    if (!rows.some((r) => r.session.agent === tab.agent && store.awaitsRead(r))) return;
     const viewed = tab.agent === "claude" ? await viewedClaudeRow(tab, rows) : pickViewed(tabCandidates(tab, rows));
-    if (!viewed?.unread) return;
+    if (!viewed || !store.awaitsRead(viewed)) return;
     store.markRead(LOCAL_ID, viewed.session, Date.now());
     refresh();
   };
@@ -675,6 +735,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await context.workspaceState.update(PENDING_DELETES_KEY, { ids, at: Date.now() });
     },
     sshHost: (machineId) => machines.machines.find((m) => m.id === machineId)?.sshHost,
+    activateApp: appActivator(appActivation(vscode.env.appRoot, process.platform, vscode.env.remoteName), appendLog),
     windowFor: async (cwd) => {
       if (!windowRecordsWanted) return undefined;
       return findWindowForFolder(windowsDir, cwd, { isAlive: pidAlive, canonical, now: Date.now() });
@@ -752,10 +813,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     markAllRead: () => {
       const now = Date.now();
       for (const r of currentAttention()) store.markRead(r.machineId, r.session, now);
+      // A session at work again since its notification is not listed, but the
+      // user was told about it: left out, its next finished turn would stay quiet.
+      for (const id of store.machineIds()) {
+        for (const r of store.rows(id)) if (r.session.status === "running" && store.awaitsRead(r)) store.markRead(id, r.session, now);
+      }
       refresh();
     },
     show: async () => {
-      await raiseThisWindow();
+      await raiseThisWindow(sessionDeps);
       await vscode.commands.executeCommand("agentSessions.view.focus");
     },
     log: appendLog,
@@ -822,6 +888,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     vscode.commands.registerCommand("agentSessions.restartLocalDaemon", () => restartLocalDaemon(false)),
+    vscode.commands.registerCommand("agentSessions.sendTestNotification", () => sendTestNotification().catch((err) => appendLog(`[tray] test notification failed: ${String(err)}`))),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("agentSessions")) {
         updateShowHiddenContext();

@@ -62,24 +62,43 @@ func TestBadSchemeFallsBackToVscode(t *testing.T) {
 }
 
 func TestMenuLabel(t *testing.T) {
-	if got := menuLabel(Session{Title: "Fix tests", MachineName: "This machine"}); got != "Fix tests · This machine" {
+	if got := menuLabel(Session{Title: "Fix tests", MachineName: "This machine"}, true); got != "Fix tests · This machine" {
 		t.Fatal(got)
 	}
 	long := strings.Repeat("x", 80)
-	got := menuLabel(Session{Title: long, MachineName: "box"})
+	got := menuLabel(Session{Title: long, MachineName: "box"}, true)
 	if len([]rune(got)) > 70 || !strings.HasSuffix(got, " · box") || !strings.Contains(got, "…") {
 		t.Fatal(got)
 	}
-	if got := menuLabel(Session{Title: "  Fix\n\tthe   tests ", MachineName: "my\nbox"}); got != "Fix the tests · my box" {
+	if got := menuLabel(Session{Title: "  Fix\n\tthe   tests ", MachineName: "my\nbox"}, true); got != "Fix the tests · my box" {
 		t.Fatalf("whitespace: %q", got)
 	}
-	if got := menuLabel(Session{Title: "fix_flaky_test", MachineName: "dev_box"}); got != "fix__flaky__test · dev__box" {
+	if got := menuLabel(Session{Title: "fix_flaky_test", MachineName: "dev_box"}, true); got != "fix__flaky__test · dev__box" {
 		t.Fatalf("mnemonic: %q", got)
 	}
 	// Shortening never splits an escaped underscore.
-	got = menuLabel(Session{Title: strings.Repeat("_", 80), MachineName: "box"})
+	got = menuLabel(Session{Title: strings.Repeat("_", 80), MachineName: "box"}, true)
 	if want := strings.Repeat("__", maxTitleRunes-1) + "… · box"; got != want {
 		t.Fatalf("long underscores: %q", got)
+	}
+}
+
+// The macOS menu has no mnemonics and shows "_" as it is.
+func TestMenuLabelWithoutMnemonics(t *testing.T) {
+	if got := menuLabel(Session{Title: "  fix_flaky\ntest ", MachineName: "dev_box"}, false); got != "fix_flaky test · dev_box" {
+		t.Fatalf("got %q", got)
+	}
+	got := menuLabel(Session{Title: strings.Repeat("_", 80), MachineName: "box"}, false)
+	if want := strings.Repeat("_", maxTitleRunes-1) + "… · box"; got != want {
+		t.Fatalf("long underscores: %q", got)
+	}
+}
+
+func TestTrayTitle(t *testing.T) {
+	for count, want := range map[int]string{-1: "", 0: "", 1: "1", 12: "12"} {
+		if got := trayTitle(count); got != want {
+			t.Errorf("trayTitle(%d) = %q, want %q", count, got, want)
+		}
 	}
 }
 

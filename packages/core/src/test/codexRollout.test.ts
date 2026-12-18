@@ -207,3 +207,53 @@ test("parseRolloutMeta keeps the originator of the thread", () => {
   assert.equal(parseRolloutMeta(meta({ id: "o1", cwd: "/w", originator: "codex-tui" }))?.originator, "codex-tui");
   assert.ok(!("originator" in parseRolloutMeta(meta({ id: "o2", cwd: "/w" }))!));
 });
+
+// The completed item of a message: `clientId` is what the client that sent it for the user gave it.
+const userItem = (timestamp: string, clientId: string | undefined, text = "do it") =>
+  JSON.stringify({
+    timestamp,
+    type: "event_msg",
+    payload: { type: "item_completed", thread_id: "u1", turn_id: "t1", item: { type: "UserMessage", id: "i1", ...(clientId ? { client_id: clientId } : {}), content: [{ type: "text", text }] }, completed_at_ms: Date.parse(timestamp) },
+  });
+const otherItem = (timestamp: string, type: string) => JSON.stringify({ timestamp, type: "event_msg", payload: { type: "item_completed", item: { type, id: "i2", content: [] } } });
+
+test("readRolloutInfo tells when the user last sent a message", async () => {
+  const lines = [
+    meta({ id: "u1", timestamp: "2026-09-08T14:00:00.000Z", cwd: "/w", thread_source: "user" }),
+    stamped("task_started", "2026-09-08T14:59:31.000Z"),
+    stampedUser("<environment_context>", "2026-09-08T14:59:31.100Z"),
+    stampedUser("question", "2026-09-08T14:59:31.200Z"),
+    userItem("2026-09-08T14:59:31.300Z", "c1"),
+    otherItem("2026-09-08T14:59:35.000Z", "AgentMessage"),
+    stamped("task_complete", "2026-09-08T14:59:40.000Z"),
+    stamped("task_started", "2026-09-08T15:10:00.000Z"),
+    userItem("2026-09-08T15:10:00.100Z", "c2"),
+    // What Codex itself puts into a turn is no message of the user.
+    stampedUser("<turn_aborted>", "2026-09-08T15:10:05.000Z"),
+    otherItem("2026-09-08T15:10:06.000Z", "Reasoning"),
+    stamped("task_complete", "2026-09-08T15:10:09.000Z"),
+  ];
+  const file = await writeRollout(lines);
+  const info = await readRolloutInfo(file, (await stat(file)).size);
+  assert.equal(info?.promptAt, Date.parse("2026-09-08T15:10:00.100Z"));
+  assert.equal(info?.activityAt, Date.parse("2026-09-08T15:10:09.000Z"));
+});
+
+test("readRolloutInfo does not take other records for a message of the user", async () => {
+  const head = meta({ id: "u1", cwd: "/w", thread_source: "user" });
+  const turn = [stamped("task_started", "2026-09-08T14:59:31.000Z"), stampedUser("question", "2026-09-08T14:59:31.200Z"), stamped("task_complete", "2026-09-08T14:59:40.000Z")];
+  const read = async (...more: string[]) => {
+    const file = await writeRollout([head, ...turn, ...more]);
+    return readRolloutInfo(file, (await stat(file)).size);
+  };
+  // A Codex that writes no items for messages.
+  const old = await read();
+  assert.ok(old && !("promptAt" in old));
+  // Sent by an agent to a thread, not by a client for the user.
+  assert.equal((await read(userItem("2026-09-08T15:00:00.000Z", undefined)))?.promptAt, undefined);
+  assert.equal((await read(otherItem("2026-09-08T15:00:00.000Z", "AgentMessage")))?.promptAt, undefined);
+  // Quoted in a message: escaped there, and the record is no event.
+  assert.equal((await read(stampedUser(userItem("2026-09-08T15:00:00.000Z", "c1"), "2026-09-08T15:00:01.000Z")))?.promptAt, undefined);
+  assert.equal((await read(userItem("not a time", "c1")))?.promptAt, undefined);
+  assert.equal((await read(userItem("2026-09-08T15:00:00.000Z", "c1")))?.promptAt, Date.parse("2026-09-08T15:00:00.000Z"));
+});

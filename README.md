@@ -27,11 +27,16 @@ agents' own session stores instead and stays out of their way.
   whose tab is active in the focused window is read as it goes.
 - **Badge, notifications and a tray icon.** The number of sessions that
   finished work and wait for you is shown on the Explorer icon in the
-  activity bar, and each such session is announced once: on Linux with a
-  system notification from a small tray helper, elsewhere with a VS Code
-  message with an "Open" button; several sessions that finish at once are
-  summed up in one notification. The tray icon lists those sessions in its
-  menu and gets a dot while any wait. A session run outside VS Code, in the
+  activity bar, and each such session is announced once: on Linux and
+  macOS with a system notification from a small tray helper, elsewhere, or
+  when the system does not show the notification, with a VS Code message
+  with an "Open" button; several sessions that finish at once are summed up
+  in one notification. After its notification a session is announced
+  again only once you have read it or sent it a new prompt, however many
+  turns it finishes by itself meanwhile. The tray icon, on macOS the
+  icon in the menu bar, lists those sessions in its menu and gets a dot
+  while any wait; on macOS
+  their number stands beside it instead. A session run outside VS Code, in the
   `claude` or `codex` command line in any terminal, is followed there: it
   shows unread in the view but is not counted, listed or announced. The
   tray helper is used only in local windows; a Remote-SSH window shows VS
@@ -65,6 +70,11 @@ agents' own session stores instead and stays out of their way.
   with the AppIndicator extension, KDE, Cinnamon, XFCE, MATE). The helper opens sessions through the `code` CLI of
   the running VS Code (falling back to `xdg-open` with the `vscode` URL
   scheme).
+- For the menu bar icon and the notifications on macOS: macOS 11 or newer.
+  The helper is a small application inside the extension, "Agent Sessions"
+  in the macOS settings; macOS asks once whether it may show notifications,
+  and until you allow them, or when you turn them off, VS Code messages are
+  shown instead.
 
 ## Getting started
 
@@ -88,7 +98,7 @@ agents' own session stores instead and stays out of their way.
 | Open a remote session | Double-click opens a Remote-SSH window on the session folder of that machine (or focuses the one already open) and opens the session there. The machine's daemon must speak the current protocol; run **Prepare Machine** after updating the extension. |
 | Resume in a terminal | "Resume in Terminal" opens a terminal in the session folder with `claude --resume <id>` or `codex resume <id>` typed in, not run. |
 | Start a new session | The plus button that appears on a folder under the pointer, or "New Session…" in its context menu, asks for the agent, Claude Code or Codex, and starts a session in that folder: in this window when the folder is open in it, otherwise in a new window on the folder, a Remote-SSH one for a remote machine. |
-| Mark read / unread | Context menu. On Linux each session in the tray menu has a "Mark as read" item that clears it without opening it, and "Mark all as read" under the list clears every waiting session. Opening a session marks it read, and so does having its editor tab active in the focused window: switching to the tab or back to the window clears the mark. A session shown in the Claude Code or Codex sidebar is not detected. |
+| Mark read / unread | Context menu. On Linux and macOS each session in the tray menu has a "Mark as read" item that clears it without opening it, and "Mark all as read" under the list clears every waiting session. Opening a session marks it read, and so does having its editor tab active in the focused window: switching to the tab or back to the window clears the mark. A session shown in the Claude Code or Codex sidebar is not detected. |
 | Hide / unhide | The crossed-out eye button that appears on a session under the pointer, to the left of the pin, or "Hide Session" in the context menu, removes the session from the tree; the eye button in the header shows hidden sessions dimmed with the word `hidden`. On a hidden session the button turns into an eye that brings the session back. |
 | Pin / unpin | The pin button that appears on a session under the pointer, or "Pin Session" in the context menu, moves the session to the top of its folder and adds a pin to its icon. The same button on a pinned session unpins it. |
 | Rename | The pencil button that appears on a Claude Code or Codex session under the pointer, to the left of the eye, "Rename Session…" in the context menu, or F2 in the focused list asks for a new name and has the agent itself write it, see below. |
@@ -98,7 +108,7 @@ agents' own session stores instead and stays out of their way.
 | Folder actions | A folder's context menu marks the sessions shown under it read or unread, deletes them, or hides the folder as a whole. Hiding a folder does not change the marks of its sessions: unhide it and a session hidden on its own stays hidden. |
 | Delete | "Delete Session…" or the Delete key (Cmd+Backspace on macOS) in the focused list asks once and deletes permanently, see below. |
 | Several at once | Shift-click and Ctrl-click select several sessions; pin, hide, delete and mark-as-read then apply to the whole selection. |
-| See what waits for you | The badge on the Explorer icon counts unread sessions that are not hidden, on every machine, whatever the view filter. On Linux the same list is in the menu of the tray icon, each session a submenu with "Open" and "Mark as read", plus "Mark all as read" under the list; "Open" opens a Claude Code session in the window that has its folder open, bringing that window to the front, or in a new window on the folder when none has it; a Codex session opens in the window that shows it or has its folder, or else in the last active window. Sessions run in the `claude` or `codex` command line are left out. |
+| See what waits for you | The badge on the Explorer icon counts unread sessions that are not hidden, on every machine, whatever the view filter. On Linux and macOS the same list is in the menu of the tray icon, each session a submenu with "Open" and "Mark as read", plus "Mark all as read" under the list; "Open" opens a Claude Code session in the window that has its folder open, bringing that window to the front, or in a new window on the folder when none has it; a Codex session opens in the window that shows it or has its folder, or else in the last active window. Sessions run in the `claude` or `codex` command line are left out. |
 | Copy the id | "Copy Session ID". |
 
 ### Filter
@@ -220,6 +230,25 @@ exits by itself after 60 seconds without clients.
 If "This machine" stays disconnected, run **Restart Local Daemon** and look
 at **Show Log**; the daemon's own log is `daemon.log` next to the socket.
 
+## The tray helper
+
+One helper per machine draws the tray icon and shows the notifications for
+every local VS Code window. The first window starts it, and it exits by
+itself a few seconds after the last window is gone. It listens on
+`tray.sock` in the directory of the daemon's socket; on macOS always in
+`~/.local/share/agent-sessions/`, because a click on a notification that
+outlived the helper starts it again without a window to tell it where.
+
+- A notification the system does not show, because notifications are
+  turned off for "Agent Sessions" or there is no notification service,
+  comes as a VS Code message instead.
+- After an extension update the windows replace a running helper of an
+  older build. A helper of version 0.4.x has to be quit by hand once.
+- **Send Test Notification** sends one notification the way a real one
+  goes and writes to **Show Log** what became of it. The helper's own log
+  is `tray.log` next to its socket; on macOS it also holds what the system
+  answered to the request for the notification permission.
+
 ## Settings
 
 | Setting | Default | Meaning |
@@ -228,9 +257,9 @@ at **Show Log**; the daemon's own log is `daemon.log` next to the socket.
 | `agentSessions.codex.openTarget` | `sidebar` | Open Codex sessions in the Codex side bar or in an editor `panel`. |
 | `agentSessions.showHidden` | `false` | Show hidden sessions in the tree. |
 | `agentSessions.autoConnectOnStartup` | `true` | Connect the local machine and machines marked `autoConnect` on startup. |
-| `agentSessions.notifications` | `true` | Announce a session that finished work and waits: a system notification on Linux with the tray helper, a VS Code message otherwise. More than three at once are summed up in one notification. |
+| `agentSessions.notifications` | `true` | Announce a session that finished work and waits: a system notification on Linux and macOS with the tray helper, a VS Code message without it or when the system does not show the notification. More than three at once are summed up in one notification. |
 | `agentSessions.ssh.path` | `ssh` | The ssh binary used for remote machines. |
-| `agentSessions.tray` | `true` | Show the icon in the system tray. Linux only, local windows only (not Remote-SSH). |
+| `agentSessions.tray` | `true` | Show the icon in the system tray on Linux and in the menu bar on macOS. Local windows only (not Remote-SSH). |
 
 Machines are kept in `machines.json` under the extension's global storage;
 the file can be edited by hand.
@@ -258,7 +287,17 @@ npm test
 ```
 
 Building the tray helper needs Go 1.22 or newer; without Go the extension
-builds without a tray icon.
+builds without a tray icon. The helper for macOS needs cgo and Apple's
+frameworks, so `packages/tray/build-darwin.sh` builds it only on macOS; a
+build on Linux gives a `.vsix` without it, which on macOS shows VS Code
+messages as before. `npm run test:tray` runs the helper's tests.
+
+The GitHub Actions workflow (`.github/workflows/build.yml`) builds the
+macOS helper on a macOS runner, starts it there once
+(`packages/tray/smoke.mjs`) and packages a `.vsix` with the helpers of both
+systems; the `.vsix` is an artifact of the run. A release is published by
+hand from the `.vsix` of the run of its tag: `gh run download <run-id>`,
+then `vsce publish --packagePath` and `gh release create` with that file.
 
 Press F5 in VS Code to run the extension in an Extension Development Host.
 `npm run package -w agent-sessions` builds the `.vsix`.

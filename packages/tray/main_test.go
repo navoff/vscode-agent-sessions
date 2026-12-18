@@ -2,10 +2,14 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCheckPrivateDir(t *testing.T) {
@@ -140,5 +144,166 @@ func TestActSkipsAGoneWindowAndFallsBackToTheURI(t *testing.T) {
 	a.act(Action{Type: "show"}, "vscode://x/show")
 	if len(opened) != 2 {
 		t.Fatalf("opened = %v", opened)
+	}
+}
+
+// fakeNotifier takes every notification and answers with err at once.
+type fakeNotifier struct {
+	shown []notification
+	err   error
+}
+
+func (f *fakeNotifier) show(n notification, done func(error)) {
+	f.shown = append(f.shown, n)
+	done(f.err)
+}
+
+func (f *fakeNotifier) close() {}
+
+// served is a window whose lines the helper reads, as serve starts it; quits
+// counts the calls of app.quit.
+func served(t *testing.T, a *app) (r *bufio.Reader, windowEnd net.Conn, quits *atomic.Int32) {
+	t.Helper()
+	quits = new(atomic.Int32)
+	a.quit = func() { quits.Add(1) }
+	a.clients++
+	w, r, windowEnd := pipeWindow(t)
+	w.id = 1
+	go a.handle(w)
+	return r, windowEnd, quits
+}
+
+func readLine[T any](t *testing.T, r *bufio.Reader) T {
+	t.Helper()
+	var v T
+	line, err := r.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(line), &v); err != nil {
+		t.Fatalf("%q: %v", line, err)
+	}
+	return v
+}
+
+func writeLine(t *testing.T, c net.Conn, line string) {
+	t.Helper()
+	if _, err := c.Write([]byte(line + "\n")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowIsGreetedFirst(t *testing.T) {
+	saved, savedCommit := buildStamp, buildCommit
+	defer func() { buildStamp, buildCommit = saved, savedCommit }()
+	buildStamp, buildCommit = "1766000000", "abc1234"
+	r, _, _ := served(t, &app{scheme: "vscode"})
+	if hello := readLine[Hello](t, r); hello != (Hello{Type: "hello", Build: 1766000000, Commit: "abc1234"}) {
+		t.Fatalf("first line %+v", hello)
+	}
+}
+
+func TestNotifyWithAnIDIsAnswered(t *testing.T) {
+	n := &fakeNotifier{}
+	a := &app{scheme: "vscode-insiders", notify: n}
+	r, c, _ := served(t, a)
+	readLine[Hello](t, r)
+	writeLine(t, c, `{"type":"state","actions":true,"scheme":"vscode-insiders","sessions":[]}`)
+	writeLine(t, c, `{"type":"notify","id":"1","title":"Fix tests","body":"This machine · /w","icon":"/x/claude.svg","session":{"machine":"local","agent":"claude","id":"a1"}}`)
+	if got := readLine[Shown](t, r); got != (Shown{Type: "shown", ID: "1", OK: true}) {
+		t.Fatalf("answer %+v", got)
+	}
+	if len(n.shown) != 1 {
+		t.Fatalf("shown %d notifications", len(n.shown))
+	}
+	got := n.shown[0]
+	if got.title != "Fix tests" || got.body != "This machine · /w" || got.icon != "/x/claude.svg" || got.entry != "code-insiders" {
+		t.Fatalf("notification %+v", got)
+	}
+	wantURI := sessionURI("vscode-insiders", Session{Machine: "local", Agent: "claude", ID: "a1"})
+	if got.click.Action.Type != "open" || *got.click.Action.Session != (SessionRef{Machine: "local", Agent: "claude", ID: "a1"}) || got.click.URI != wantURI {
+		t.Fatalf("click %+v", got.click)
+	}
+	// The session it is about, for the next one about it to take its place.
+	if got.session == nil || *got.session != (SessionRef{Machine: "local", Agent: "claude", ID: "a1"}) {
+		t.Fatalf("session %+v", got.session)
+	}
+
+	// A summary has no session: its click shows the view.
+	writeLine(t, c, `{"type":"notify","id":"2","title":"4 sessions need attention","body":""}`)
+	readLine[Shown](t, r)
+	if got := n.shown[1].click; got.Action.Type != "show" || got.Action.Session != nil || got.URI != showURI("vscode-insiders") {
+		t.Fatalf("summary click %+v", got)
+	}
+	if n.shown[1].session != nil {
+		t.Fatalf("summary is about session %+v", n.shown[1].session)
+	}
+
+	// A refusal of the system goes back in its own words.
+	n.err = &notifyError{reasonDenied, "notifications are turned off"}
+	writeLine(t, c, `{"type":"notify","id":"3","title":"Fix tests","body":""}`)
+	if got := readLine[Shown](t, r); got != (Shown{Type: "shown", ID: "3", OK: false, Error: "notifications are turned off", Reason: reasonDenied}) {
+		t.Fatalf("refusal %+v", got)
+	}
+	n.err = errors.New("org.freedesktop.DBus.Error.ServiceUnknown")
+	writeLine(t, c, `{"type":"notify","id":"4","title":"Fix tests","body":""}`)
+	if got := readLine[Shown](t, r); got.OK || got.Reason != reasonFailed || got.Error != "org.freedesktop.DBus.Error.ServiceUnknown" {
+		t.Fatalf("failure %+v", got)
+	}
+}
+
+// A window of an older extension sends no id and reads no answers.
+func TestNotifyWithoutAnIDIsNotAnswered(t *testing.T) {
+	n := &fakeNotifier{}
+	r, c, _ := served(t, &app{scheme: "vscode", notify: n})
+	readLine[Hello](t, r)
+	writeLine(t, c, `{"type":"notify","title":"Old window","body":""}`)
+	writeLine(t, c, `{"type":"notify","id":"next","title":"New window","body":""}`)
+	if got := readLine[Shown](t, r); got.ID != "next" {
+		t.Fatalf("answer %+v", got)
+	}
+	if len(n.shown) != 2 {
+		t.Fatalf("shown %d notifications", len(n.shown))
+	}
+}
+
+func TestNotifyWithoutAServiceIsRefused(t *testing.T) {
+	r, c, _ := served(t, &app{scheme: "vscode"})
+	readLine[Hello](t, r)
+	writeLine(t, c, `{"type":"notify","id":"1","title":"Fix tests","body":""}`)
+	if got := readLine[Shown](t, r); got.OK || got.Reason != reasonUnavailable || got.Error == "" {
+		t.Fatalf("answer %+v", got)
+	}
+}
+
+func TestQuitEndsTheHelperAndLeavesTheConnectionOpen(t *testing.T) {
+	r, c, quits := served(t, &app{scheme: "vscode"})
+	readLine[Hello](t, r)
+	writeLine(t, c, `{"type":"bogus"}`)
+	if quits.Load() != 0 {
+		t.Fatal("quit on an unknown line")
+	}
+	writeLine(t, c, `{"type":"quit"}`)
+	// The next line is taken only after the quit was handled.
+	writeLine(t, c, `{"type":"state","sessions":[]}`)
+	if quits.Load() != 1 {
+		t.Fatalf("quit called %d times", quits.Load())
+	}
+	// The window tells the end of the helper by the socket closing, so the
+	// helper must not close it before it is gone.
+	_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := r.ReadByte(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("connection closed or written to after quit: %v", err)
+	}
+}
+
+func TestClickOfANotificationGoesThroughAct(t *testing.T) {
+	var opened []string
+	a := &app{scheme: "vscode", openURI: func(_, uri string) { opened = append(opened, uri) }}
+	c := click{Action: Action{Type: "show"}, URI: showURI("vscode")}
+	// No window: the URI, as after a click that started the helper on macOS.
+	a.act(c.Action, c.URI)
+	if len(opened) != 1 || opened[0] != "vscode://navoff.vscode-agent-sessions/show" {
+		t.Fatalf("opened %v", opened)
 	}
 }

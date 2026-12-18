@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -75,18 +76,24 @@ const (
 	maxMenuSessions = 15
 )
 
-// menuText puts text on one line and escapes "_", which DBusMenu takes for a
-// mnemonic marker.
-func menuText(text string) string {
-	return strings.ReplaceAll(strings.Join(strings.Fields(text), " "), "_", "__")
+// menuText puts text on one line and, for a menu with mnemonics, escapes "_",
+// which DBusMenu takes for a mnemonic marker.
+func menuText(text string, mnemonics bool) string {
+	text = strings.Join(strings.Fields(text), " ")
+	if mnemonics {
+		text = strings.ReplaceAll(text, "_", "__")
+	}
+	return text
 }
 
-func menuLabel(s Session) string {
+// menuLabel is the menu item of session s; mnemonics tells whether the menu
+// of this platform reads "_" as a mnemonic marker.
+func menuLabel(s Session, mnemonics bool) string {
 	title := []rune(strings.Join(strings.Fields(s.Title), " "))
 	if len(title) > maxTitleRunes {
 		title = append(title[:maxTitleRunes-1], '…')
 	}
-	return fmt.Sprintf("%s · %s", menuText(string(title)), menuText(s.MachineName))
+	return fmt.Sprintf("%s · %s", menuText(string(title), mnemonics), menuText(s.MachineName, mnemonics))
 }
 
 // menuSessions is the part of the list the menu shows, and how many are left out.
@@ -112,21 +119,31 @@ func tooltip(count int) string {
 	}
 }
 
+// trayTitle is the text beside the icon where the tray shows one (the macOS
+// menu bar): how many sessions wait, nothing when none does.
+func trayTitle(count int) string {
+	if count <= 0 {
+		return ""
+	}
+	return strconv.Itoa(count)
+}
+
 // openWeb hands an https URL to the desktop browser.
 func openWeb(url string) {
-	runOpener("xdg-open", url, nil)
+	runOpener(opener, url, nil)
 }
 
 // openURI opens uri in VS Code. With cli set it runs the CLI wrapper of the
 // running VS Code (`code --open-url`), because the system handler of the
 // vscode scheme may call the Electron binary, which rejects --open-url. If
-// the CLI fails, or cli is empty, it falls back to xdg-open.
+// the CLI fails, or cli is empty, it falls back to the opener of the
+// platform (xdg-open, on macOS open).
 func openURI(cli, uri string) {
 	if cli == "" {
-		runOpener("xdg-open", uri, nil)
+		runOpener(opener, uri, nil)
 		return
 	}
-	runOpener(cli, uri, func() { runOpener("xdg-open", uri, nil) }, "--open-url")
+	runOpener(cli, uri, func() { runOpener(opener, uri, nil) }, "--open-url")
 }
 
 // runOpener starts name with args and uri in the background and logs a

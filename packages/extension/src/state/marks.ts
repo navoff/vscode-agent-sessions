@@ -58,6 +58,18 @@ export class SessionMarks {
     void this.store.update(`notified/${key}`, ts);
   }
 
+  /**
+   * Whether the user was told about the session and has not read it since:
+   * its seen mark is older than its notified one. Such a session is not
+   * announced again unless the user sent it a prompt meanwhile (see
+   * AttentionTracker.toNotify).
+   */
+  announcedUnseen(key: string): boolean {
+    const notified = this.lastNotified(key);
+    const seen = this.lastSeen(key);
+    return notified !== undefined && seen !== undefined && seen < notified;
+  }
+
   /** Whether the sessions waiting at the first run were recorded as notified (see AttentionTracker.seedIfNeeded). */
   isNotifySeeded(): boolean {
     return this.store.get<boolean>("attention/seeded") === true;

@@ -21,6 +21,8 @@ export interface CodexRolloutInfo {
   activityAt?: number;
   /** The working directory Codex last recorded, when it is not the one the thread started in. */
   cwd?: string;
+  /** When a client last sent a message of the user, see `userMessageAt`; undefined when the part read has none. */
+  promptAt?: number;
 }
 
 const HEAD_BYTES = 2 * 1024 * 1024;
@@ -138,8 +140,33 @@ function cwdOf(line: string): string | undefined {
   return typeof cwd === "string" && cwd ? cwd : undefined;
 }
 
+/**
+ * When the record is a message a client sent for the user: the completed
+ * `UserMessage` item of a turn, with the id its client gave it. The context
+ * Codex puts in front of a turn (environment, instructions, the note of an
+ * aborted turn) is written as `user` response items, never as such an item,
+ * and the item of a message that an agent sent to a thread it spawned has
+ * no client id. A Codex that writes no such items gives undefined.
+ */
+function userMessageAt(line: string): number | undefined {
+  if (!line.includes('"item_completed"') || !line.includes('"UserMessage"') || !line.includes('"client_id"')) return undefined;
+  let r: unknown;
+  try {
+    r = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  const rec = r as { type?: unknown; timestamp?: unknown; payload?: { type?: unknown; item?: { type?: unknown; client_id?: unknown } | null } | null } | null;
+  const item = rec?.type === "event_msg" && rec.payload?.type === "item_completed" ? rec.payload.item : undefined;
+  if (item?.type !== "UserMessage" || typeof item.client_id !== "string" || typeof rec?.timestamp !== "string") return undefined;
+  const ts = Date.parse(rec.timestamp);
+  return Number.isFinite(ts) ? ts : undefined;
+}
+
 interface TailScan {
   status?: string;
+  /** The last message of the user in the block, see userMessageAt. */
+  promptAt?: number;
   /** The last working directory recorded in the block. */
   cwd?: string;
   activityAt?: number;
@@ -154,6 +181,7 @@ function scanTail(text: string): TailScan {
     out.cwd = cwdOf(line) ?? out.cwd;
     if (line.includes('"event_msg"')) {
       if (!line.includes('"thread_settings_applied"')) out.lastEventAt = timestampOf(line) ?? out.lastEventAt;
+      out.promptAt = userMessageAt(line) ?? out.promptAt;
       const m = STATUS_EVENT.exec(line);
       if (m) {
         out.status = m[1];
@@ -175,7 +203,8 @@ export function statusFromTail(tail: string): SessionStatus {
 }
 
 // Reads the file backwards in 64 KB chunks until a task event, an activity
-// time and a working directory are found.
+// time and a working directory are found. The last message of the user is
+// taken when it lies in the part read; the scan does not go on for it.
 // The partial first line of each chunk is carried over to the next (earlier)
 // chunk. The scan stops after TAIL_MAX_BYTES to bound the cost on huge files.
 /** A turn that has written nothing for this long is treated as abandoned, not running. */
@@ -185,7 +214,7 @@ export async function readTailBackwards(
   fh: FileHandle,
   size: number,
   now: number = Date.now(),
-): Promise<{ status: SessionStatus; activityAt?: number; cwd?: string }> {
+): Promise<{ status: SessionStatus; activityAt?: number; cwd?: string; promptAt?: number }> {
   const limit = Math.max(0, size - TAIL_MAX_BYTES);
   let end = size;
   let carry = Buffer.alloc(0);
@@ -193,6 +222,7 @@ export async function readTailBackwards(
   let activityAt: number | undefined;
   let lastEventAt: number | undefined;
   let cwd: string | undefined;
+  let promptAt: number | undefined;
   while (end > limit && (status === undefined || activityAt === undefined || cwd === undefined)) {
     const start = Math.max(limit, end - TAIL_CHUNK_BYTES);
     const chunk = Buffer.alloc(end - start);
@@ -218,9 +248,10 @@ export async function readTailBackwards(
     if (activityAt === undefined && scan.activityAt !== undefined) activityAt = scan.activityAt;
     if (lastEventAt === undefined && scan.lastEventAt !== undefined) lastEventAt = scan.lastEventAt;
     if (cwd === undefined && scan.cwd !== undefined) cwd = scan.cwd;
+    if (promptAt === undefined && scan.promptAt !== undefined) promptAt = scan.promptAt;
   }
   const alive = lastEventAt === undefined || now - lastEventAt < STALE_RUNNING_MS;
-  return { status: status === "task_started" && alive ? "running" : "idle", activityAt, cwd };
+  return { status: status === "task_started" && alive ? "running" : "idle", activityAt, cwd, promptAt };
 }
 
 export async function readStatusBackwards(fh: FileHandle, size: number): Promise<SessionStatus> {
@@ -246,6 +277,7 @@ export async function readRolloutInfo(filePath: string, size: number, now: numbe
     const firstPrompt = normalizeFirstPrompt(text);
     if (firstPrompt) info.firstPrompt = firstPrompt;
     if (tail.cwd !== undefined && tail.cwd !== meta.cwd) info.cwd = tail.cwd;
+    if (tail.promptAt !== undefined) info.promptAt = tail.promptAt;
     return info;
   } finally {
     await fh.close();

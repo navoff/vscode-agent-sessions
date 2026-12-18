@@ -72,6 +72,13 @@ interface CacheEntry {
   mtimeMs: number;
   size: number;
   info: CodexRolloutInfo | undefined;
+  /**
+   * When the user last sent a message: the latest one any read of the
+   * rollout found. A read goes back only as far as it has to, and a long
+   * turn leaves its message behind that, so a read that finds none keeps
+   * the value.
+   */
+  promptAt: number | undefined;
 }
 
 export class CodexProvider implements SessionProvider {
@@ -126,7 +133,9 @@ export class CodexProvider implements SessionProvider {
         } catch (err) {
           this.log(`codex: cannot read ${file}: ${String(err)}`);
         }
-        entry = { mtimeMs: st.mtimeMs, size: st.size, info };
+        const before = entry?.promptAt;
+        const promptAt = before !== undefined && (info?.promptAt === undefined || before > info.promptAt) ? before : info?.promptAt;
+        entry = { mtimeMs: st.mtimeMs, size: st.size, info, promptAt };
         this.cache.set(file, entry);
       }
       const info = entry.info;
@@ -145,6 +154,7 @@ export class CodexProvider implements SessionProvider {
         status: info.status,
       };
       if (info.firstPrompt) session.firstPrompt = info.firstPrompt;
+      if (entry.promptAt !== undefined) session.lastPromptAt = entry.promptAt;
       result.set(info.meta.id, session);
       metaOf.set(info.meta.id, info.meta);
     }

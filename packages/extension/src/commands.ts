@@ -41,6 +41,12 @@ export interface CommandDeps {
   runningHere(codexPid: number): Promise<string[]>;
   /** Records Codex sessions for this window to delete right after its next reload. */
   rememberPendingDeletes(ids: string[]): Promise<void>;
+  /**
+   * Makes VS Code the active application where focusing one of its windows
+   * does not (macOS, see tray/appActivation.ts); does nothing elsewhere.
+   * Never rejects. Only for a request that came from outside VS Code.
+   */
+  activateApp(): Promise<void>;
   log: vscode.OutputChannel;
 }
 
@@ -233,8 +239,10 @@ export async function confirmAndMoveSessions(deps: CommandDeps, machineId: strin
  * Hands a local session over to the window that has its folder open, bringing
  * that window to the front, or to a new window on the folder when none has it.
  * Either window opens the session once it is focused or activated.
+ * `fromOutside` says the request came from outside VS Code, which may be
+ * behind another application.
  */
-export async function handOverToWindow(deps: CommandDeps, session: SessionInfo): Promise<"handed" | "failed"> {
+export async function handOverToWindow(deps: CommandDeps, session: SessionInfo, fromOutside = false): Promise<"handed" | "failed"> {
   try {
     await deps.pendingOpen("local", session);
   } catch (err) {
@@ -246,6 +254,12 @@ export async function handOverToWindow(deps: CommandDeps, session: SessionInfo):
     return undefined;
   });
   const target = win ? windowRecordTarget(win, session.cwd) : session.cwd;
+  // On macOS the focus below does not bring VS Code in front of another
+  // application (see raiseThisWindow). The session is recorded by now: the
+  // application may come up with the very window that is to open it, and a
+  // window that is open already looks for a recorded session only when it
+  // gets the focus.
+  if (fromOutside) await deps.activateApp();
   await vscode.commands.executeCommand("vscode.openFolder", localFolderUri(target), { forceNewWindow: true });
   return "handed";
 }
@@ -281,7 +295,7 @@ async function offerClaudeFolder(deps: CommandDeps, session: SessionInfo): Promi
  * A remote session opens in a Remote-SSH window on its folder: the machine's
  * daemon records it, and the extension in that window picks it up on activation.
  */
-async function openRemoteSession(deps: CommandDeps, machineId: string, session: SessionInfo): Promise<void> {
+async function openRemoteSession(deps: CommandDeps, machineId: string, session: SessionInfo, fromOutside = false): Promise<void> {
   const host = deps.sshHost(machineId);
   if (!host) return;
   if (!session.cwd) {
@@ -294,6 +308,8 @@ async function openRemoteSession(deps: CommandDeps, machineId: string, session: 
     void vscode.window.showErrorMessage(`Cannot open "${session.title}" on ${host}: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
+  // As in handOverToWindow: once the session is recorded, before the focus.
+  if (fromOutside) await deps.activateApp();
   await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.parse(remoteFolderUri(host, session.cwd)), { forceNewWindow: true });
   deps.store.markRead(machineId, session, Date.now());
   deps.refresh();
@@ -309,16 +325,27 @@ export interface OpenSessionOptions {
    * The request came from outside VS Code, such as a click in the tray, and
    * this window may be behind others: bring it to the front when the session
    * opens here. A window the session is handed over to comes up by itself.
+   * VS Code as a whole may be behind another application as well, see
+   * `CommandDeps.activateApp`.
    */
   raise?: boolean;
 }
 
 /**
- * Brings this window to the front: `vscode.openFolder` on the window's own
- * target focuses it (see state/windowRegistry.ts). A window without a folder
- * or with an unsaved multi-root workspace has no such target and stays put.
+ * Brings this window to the front for a request from outside VS Code:
+ * `vscode.openFolder` on the window's own target focuses it (see
+ * state/windowRegistry.ts). A window without a folder or with an unsaved
+ * multi-root workspace has no such target and stays where it is among the
+ * windows of VS Code.
  */
-export async function raiseThisWindow(): Promise<void> {
+export async function raiseThisWindow(deps: Pick<CommandDeps, "activateApp">): Promise<void> {
+  // On macOS that focus only puts the window first among the windows of VS
+  // Code: since Electron 7 a window focused by a program does not bring its
+  // application to the foreground. Only app.focus({ steal: true }) does, as
+  // VS Code's own source notes, and an extension cannot call it. So with
+  // another application in front, VS Code is made the active one first; the
+  // focus then decides which of its windows is in front.
+  await deps.activateApp();
   const ws = vscode.workspace.workspaceFile;
   const target = ws ? (ws.scheme === "file" ? ws : undefined) : vscode.workspace.workspaceFolders?.[0]?.uri;
   if (target) await vscode.commands.executeCommand("vscode.openFolder", target, { forceNewWindow: true });
@@ -339,25 +366,25 @@ async function codexBelongsElsewhere(deps: CommandDeps, session: SessionInfo): P
 }
 
 export async function openSession(deps: CommandDeps, machineId: string, session: SessionInfo, opts?: OpenSessionOptions): Promise<void> {
-  if (machineId !== "local") return openRemoteSession(deps, machineId, session);
+  if (machineId !== "local") return openRemoteSession(deps, machineId, session, opts?.raise);
   if (!checkSessionId(session.id)) return;
   if (session.agent === "claude") {
     if (!vscode.extensions.getExtension(CLAUDE_EXTENSION) && !(await offerInstall(CLAUDE_EXTENSION, "Claude Code"))) return;
     const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
     const here = await claudeFindsSession(session.cwd, folders);
     if (!here && opts?.autoHandOver && (await isDirectory(session.cwd))) {
-      await handOverToWindow(deps, session);
+      await handOverToWindow(deps, session, opts.raise);
       return;
     }
-    if (opts?.raise) await raiseThisWindow();
+    if (opts?.raise) await raiseThisWindow(deps);
     if (!here) return offerClaudeFolder(deps, session);
     await vscode.commands.executeCommand("claude-vscode.editor.open", session.id);
   } else if (session.agent === "codex") {
     if (opts?.autoHandOver && (await codexBelongsElsewhere(deps, session))) {
-      await handOverToWindow(deps, session);
+      await handOverToWindow(deps, session, opts.raise);
       return;
     }
-    if (opts?.raise) await raiseThisWindow();
+    if (opts?.raise) await raiseThisWindow(deps);
     if (!vscode.extensions.getExtension(CODEX_EXTENSION) && !(await offerInstall(CODEX_EXTENSION, "Codex"))) return;
     warnAboutCodexStartup();
     await openCodexThread(deps, session.id);

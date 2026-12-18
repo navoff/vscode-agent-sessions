@@ -33,6 +33,36 @@ test("running sessions are never unread; markRead clears; markUnread sets", () =
   assert.equal(store.rows("local")[0].unread, true);
 });
 
+test("awaitsRead: unread, or announced and not read since, also while the session works", () => {
+  const marks = new SessionMarks(new MemStore());
+  const store = new SessionStore(marks);
+  const only = () => store.rows("local")[0];
+  store.setMachineSessions("local", map(s("a")));
+  assert.equal(store.awaitsRead(only()), false, "read and never announced");
+  store.setMachineSessions("local", map(s("a", { updatedAt: 200 })));
+  assert.equal(store.awaitsRead(only()), true, "unread");
+  marks.setLastNotified("local/claude:a", 200);
+  // At work again: not unread, but the notification was not read.
+  store.setMachineSessions("local", map(s("a", { updatedAt: 300, status: "running" })));
+  assert.equal(only().unread, false);
+  assert.equal(store.awaitsRead(only()), true);
+  store.markRead("local", s("a"), 350);
+  assert.equal(store.awaitsRead(only()), false, "read since the notification");
+  // A running session that was read and never announced since has nothing to record.
+  store.setMachineSessions("local", map(s("a", { updatedAt: 400, status: "running" })));
+  assert.equal(store.awaitsRead(only()), false);
+});
+
+test("a session marked unread by hand awaits a read until it gets one", () => {
+  const store = new SessionStore(new SessionMarks(new MemStore()));
+  store.setMachineSessions("local", map(s("a")));
+  store.markUnread("local", s("a"));
+  store.setMachineSessions("local", map(s("a", { updatedAt: 200, status: "running" })));
+  assert.equal(store.awaitsRead(store.rows("local")[0]), true);
+  store.markRead("local", s("a"), 250);
+  assert.equal(store.awaitsRead(store.rows("local")[0]), false);
+});
+
 test("hidden flag is stored per machine and session", () => {
   const mem = new MemStore();
   const store = new SessionStore(new SessionMarks(mem));

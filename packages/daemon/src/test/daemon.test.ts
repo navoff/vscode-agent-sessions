@@ -336,11 +336,22 @@ test("stop during an in-flight refresh sends nothing afterwards", async () => {
   assert.equal(h.claude.snapshotCalls, 1);
 });
 
+test("the time of the last prompt goes to the window as the daemon has it, and may be missing", () => {
+  const withPrompt = s("claude", "a", { lastPromptAt: 5 });
+  // A daemon of an older version on a remote machine sends sessions without it.
+  const without = s("claude", "b");
+  assert.deepEqual(parseDaemonMessage(JSON.stringify({ type: "snapshot", sessions: [withPrompt, without] })), { type: "snapshot", sessions: [withPrompt, without] });
+  assert.deepEqual(parseDaemonMessage(JSON.stringify({ type: "changed", upserted: [withPrompt], removed: [] })), { type: "changed", upserted: [withPrompt], removed: [] });
+});
+
 test("sameSession compares the fields that matter", () => {
   assert.ok(sameSession(s("claude", "a"), s("claude", "a")));
   assert.ok(!sameSession(s("claude", "a"), s("claude", "a", { status: "running" })));
   assert.ok(!sameSession(s("claude", "a"), s("claude", "a", { firstPrompt: "p" })));
   assert.ok(!sameSession(s("claude", "a", { client: "vscode" }), s("claude", "a", { client: "other" })));
+  assert.ok(!sameSession(s("claude", "a"), s("claude", "a", { lastPromptAt: 5 })));
+  assert.ok(!sameSession(s("claude", "a", { lastPromptAt: 5 }), s("claude", "a", { lastPromptAt: 6 })));
+  assert.ok(sameSession(s("claude", "a", { lastPromptAt: 5 }), s("claude", "a", { lastPromptAt: 5 })));
   const live = (pid: number, statusUpdatedAt: number) => s("claude", "a", { live: { pid, statusUpdatedAt } });
   assert.ok(sameSession(live(1, 10), live(1, 10)));
   assert.ok(!sameSession(live(1, 10), live(2, 10)));

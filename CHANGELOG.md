@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+- macOS gets the tray helper that Linux has: an icon in the menu bar with
+  the number of sessions that wait for you beside it and the same menu
+  ("Open", "Mark as read", "Mark all as read"), and a system notification
+  when a session finishes work, whose click opens the session in the
+  window of its folder and brings VS Code in front of the application
+  you were in. So far macOS showed a VS Code message, which is
+  not seen while VS Code is in the background. macOS asks once whether
+  "Agent Sessions" may show notifications; a click on a notification
+  still in Notification Center after VS Code was closed starts VS Code
+  and opens the session. Needs macOS 11 or newer; the helper is signed
+  without an Apple developer certificate.
+- A notification the system does not show now comes as a VS Code message
+  instead of getting lost: the tray helper tells the window what became
+  of each one. This covers notifications turned off for "Agent Sessions"
+  in the macOS settings, where the Agent Sessions output then says where
+  to turn them on, and a Linux desktop without a notification service.
+- A session is announced once and then stays quiet until you read it or
+  send it a new prompt. So far every turn it finished brought another
+  notification, so a session that a background task kept starting again
+  sent them in a row, also at night. It still counts in the badge and in
+  the tray menu. Reading is opening the session, "Mark as read", or having
+  its tab in front in the focused window, now also while the session
+  works. A prompt counts wherever you type it: in a tab, in the Claude
+  Code or Codex sidebar, in a window on another machine. For a session on
+  a remote machine this needs the daemon of this version there: run
+  "Prepare Machine" again; until then only reading counts.
+- A system notification about a session takes the place of the earlier one
+  about the same session, so the notification list of the system holds at
+  most one per session.
+- "Agent Sessions: Send Test Notification" sends one notification the way
+  a real one goes and writes to the Agent Sessions output what became of
+  it and where the log of the tray helper is.
+- The tray helper keeps a log, `tray.log` next to its socket: its build,
+  the system it runs on, the windows that connect, every notification
+  with what the system answered, and every click with where it went.
+- After an update the windows replace a running tray helper of an older
+  build instead of leaving it until the last window is closed. A helper
+  of version 0.4.x cannot be told to quit and has to be ended by hand
+  once.
+
 ## 0.4.2 - 2026-11-23
 
 - A session run outside VS Code, in the `claude` or `codex` command line

@@ -1,0 +1,238 @@
+# Builds the extension package with the tray helpers of both systems. The
+# helper for macOS needs cgo with Apple's frameworks, so it is built, tested
+# and started once on a macOS runner; the Linux job tests the rest, takes the
+# bundle over and packages the .vsix, which is the artifact of the run. A
+# release is published by hand from the .vsix of the run of its tag.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Named, so that a failure inside a pipe fails the step (-o pipefail).
+    shell: bash
+
+jobs:
+  tray-darwin:
+    name: Tray helper for macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      # The oldest macOS the helper runs on; build-darwin.sh sets the same.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      APP: packages/extension/dist/tray/darwin/AgentSessions.app
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: packages/tray/go.mod
+          cache-dependency-path: packages/tray/go.sum
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Test the helper
+        working-directory: packages/tray
+        timeout-minutes: 15
+        run: |
+          go version
+          go vet ./...
+          go test ./...
+
+      - name: Build the application bundle
+        timeout-minutes: 15
+        run: sh packages/tray/build-darwin.sh
+
+      - name: Describe the bundle
+        timeout-minutes: 5
+        run: |
+          sw_vers
+          cat packages/extension/dist/tray/darwin/build.json
+          plutil -p "$APP/Contents/Info.plist"
+          lipo -info "$APP/Contents/MacOS/agent-sessions-tray"
+          lipo "$APP/Contents/MacOS/agent-sessions-tray" -verify_arch arm64 x86_64
+          codesign --display --verbose=4 "$APP" 2>&1
+          codesign --verify --strict --verbose=2 "$APP" 2>&1
+          find "$APP" -type f | sort
+
+      # Starts the bundle the way the extension does and talks to it over a
+      # socket of its own: a helper that crashes on start or on its first
+      # notification fails here, and its log shows what macOS answered. On a
+      # fresh runner macOS has not been asked about notifications yet, so
+      # this start is the one that shows what becomes of the request for the
+      # permission: the test waits for the helper to log its outcome, takes
+      # pictures of the screen meanwhile (screen-2s.png, screen-10s.png) and
+      # sends a second notification. Neither what macOS answers nor a runner
+      # that does not allow screen capture is a failure.
+      - name: Start the helper once
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          node packages/tray/smoke.mjs --helper "$APP" --dir "$RUNNER_TEMP/smoke" --screenshot "$RUNNER_TEMP/smoke/screen.png" 2>&1 | tee "$RUNNER_TEMP/smoke/smoke.txt"
+
+      # A second start, for the line a new process logs about the permission
+      # once macOS has been asked, and a picture of the menu bar then. It is
+      # kept short: no waiting, even if the permission is still undetermined.
+      - name: Start the helper a second time
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/second"
+          node packages/tray/smoke.mjs --helper "$APP" --dir "$RUNNER_TEMP/second" --permission-wait 0 --screenshot "$RUNNER_TEMP/second/screen.png" 2>&1 | tee "$RUNNER_TEMP/second/smoke.txt"
+
+      - name: Upload the logs of the helper
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tray-darwin-logs
+          # Named by kind: the directories also hold the socket and its lock.
+          path: |
+            ${{ runner.temp }}/smoke/smoke.txt
+            ${{ runner.temp }}/smoke/tray.log
+            ${{ runner.temp }}/smoke/*.png
+            ${{ runner.temp }}/second/smoke.txt
+            ${{ runner.temp }}/second/tray.log
+            ${{ runner.temp }}/second/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+      # A tar keeps the executable bit, which an artifact alone does not.
+      # Without the macOS metadata: GNU tar would unpack it as "._" files
+      # inside the bundle, which the signature does not cover.
+      - name: Pack the bundle
+        timeout-minutes: 5
+        env:
+          COPYFILE_DISABLE: "1"
+        run: |
+          tar --no-xattrs --no-mac-metadata -C packages/extension/dist/tray -cf "$RUNNER_TEMP/tray-darwin.tar" darwin
+          tar -tvf "$RUNNER_TEMP/tray-darwin.tar"
+
+      - name: Upload the bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: tray-darwin
+          path: ${{ runner.temp }}/tray-darwin.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  vsix:
+    name: Extension package
+    needs: tray-darwin
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DARWIN: packages/extension/dist/tray/darwin
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: packages/tray/go.mod
+          cache-dependency-path: packages/tray/go.sum
+
+      - name: Install the dependencies
+        timeout-minutes: 10
+        run: npm ci
+
+      - name: Test the extension
+        timeout-minutes: 15
+        run: npm test
+
+      - name: Test the helper
+        working-directory: packages/tray
+        timeout-minutes: 15
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt would change: $unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go test ./...
+
+      - name: Download the helper for macOS
+        uses: actions/download-artifact@v8
+        with:
+          name: tray-darwin
+          path: ${{ runner.temp }}/tray-darwin
+
+      # Before packaging: the package script builds everything again, and
+      # that build leaves dist/tray/darwin alone when it does not run on macOS.
+      - name: Put the helper for macOS into dist
+        timeout-minutes: 5
+        run: |
+          mkdir -p packages/extension/dist/tray
+          tar -C packages/extension/dist/tray -xf "$RUNNER_TEMP/tray-darwin/tray-darwin.tar"
+          test -x "$DARWIN/AgentSessions.app/Contents/MacOS/agent-sessions-tray"
+          stray=$(find "$DARWIN" -name '._*')
+          if [ -n "$stray" ]; then
+            echo "::error::macOS metadata files in the bundle, they break its signature: $stray"
+            exit 1
+          fi
+          cp -R "$DARWIN" "$RUNNER_TEMP/darwin-as-built"
+
+      - name: Package the extension
+        timeout-minutes: 15
+        run: npm run package --workspace packages/extension < /dev/null
+
+      - name: Check and name the package
+        id: package
+        timeout-minutes: 5
+        working-directory: packages/extension
+        run: |
+          version=$(node -p "require('./package.json').version")
+          built="vscode-agent-sessions-$version.vsix"
+          name="vscode-agent-sessions-$version-${GITHUB_SHA::7}.vsix"
+          unzip -Z1 "$built" > "$RUNNER_TEMP/vsix-files.txt"
+          cat "$RUNNER_TEMP/vsix-files.txt"
+          app=extension/dist/tray/darwin/AgentSessions.app/Contents
+          for file in \
+            extension/dist/extension.cjs \
+            extension/dist/daemon.mjs \
+            extension/dist/tray/build.json \
+            extension/dist/tray/linux-amd64/agent-sessions-tray \
+            extension/dist/tray/linux-arm64/agent-sessions-tray \
+            extension/dist/tray/darwin/build.json \
+            "$app/Info.plist" \
+            "$app/MacOS/agent-sessions-tray" \
+            "$app/Resources/AppIcon.icns" \
+            "$app/_CodeSignature/CodeResources"; do
+            if ! grep -Fxq "$file" "$RUNNER_TEMP/vsix-files.txt"; then
+              echo "::error::$file is missing from $built"
+              exit 1
+            fi
+          done
+          # The bundle in the package is the one the macOS job signed, file
+          # for file, and its executable is still one.
+          unzip -q "$built" -d "$RUNNER_TEMP/vsix"
+          diff -r "$RUNNER_TEMP/darwin-as-built" "$RUNNER_TEMP/vsix/extension/dist/tray/darwin"
+          for exe in "$app/MacOS/agent-sessions-tray" extension/dist/tray/linux-amd64/agent-sessions-tray extension/dist/tray/linux-arm64/agent-sessions-tray; do
+            if [ ! -x "$RUNNER_TEMP/vsix/$exe" ]; then
+              echo "::error::$exe is not executable in $built"
+              exit 1
+            fi
+          done
+          mv "$built" "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: packages/extension/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+          retention-days: 14

@@ -27,11 +27,16 @@ agents' own session stores instead and stays out of their way.
   whose tab is active in the focused window is read as it goes.
 - **Badge, notifications and a tray icon.** The number of sessions that
   finished work and wait for you is shown on the Explorer icon in the
-  activity bar, and each such session is announced once: on Linux with a
-  system notification from a small tray helper, elsewhere with a VS Code
-  message with an "Open" button; several sessions that finish at once are
-  summed up in one notification. The tray icon lists those sessions in its
-  menu and gets a dot while any wait. A session run outside VS Code, in the
+  activity bar, and each such session is announced once: on Linux and
+  macOS with a system notification from a small tray helper, elsewhere, or
+  when the system does not show the notification, with a VS Code message
+  with an "Open" button; several sessions that finish at once are summed up
+  in one notification. After its notification a session is announced
+  again only once you have read it or sent it a new prompt, however many
+  turns it finishes by itself meanwhile. The tray icon, on macOS the
+  icon in the menu bar, lists those sessions in its menu and gets a dot
+  while any wait; on macOS
+  their number stands beside it instead. A session run outside VS Code, in the
   `claude` or `codex` command line in any terminal, is followed there: it
   shows unread in the view but is not counted, listed or announced. The
   tray helper is used only in local windows; a Remote-SSH window shows VS
@@ -63,6 +68,11 @@ agents' own session stores instead and stays out of their way.
   with the AppIndicator extension, KDE, Cinnamon, XFCE, MATE). The helper opens sessions through the `code` CLI of
   the running VS Code (falling back to `xdg-open` with the `vscode` URL
   scheme).
+- For the menu bar icon and the notifications on macOS: macOS 11 or newer.
+  The helper is a small application inside the extension, "Agent Sessions"
+  in the macOS settings; macOS asks once whether it may show notifications,
+  and until you allow them, or when you turn them off, VS Code messages are
+  shown instead.
 
 ## Getting started
 
@@ -94,7 +104,7 @@ agents' own session stores instead and stays out of their way.
 | Order | Sessions in a folder show pinned ones first, then other running sessions, then the rest. Each group goes by last update, most recent first. |
 | Delete | "Delete Session…" or the Delete key (Cmd+Backspace on macOS) in the focused list asks once and deletes permanently, see below. |
 | Several at once | Shift-click and Ctrl-click select several sessions; pin, hide, delete and mark-as-read then apply to the whole selection. |
-| See what waits for you | The badge on the Explorer icon counts unread sessions that are not hidden, on every machine, whatever the view filter. On Linux the same list is in the menu of the tray icon; a click opens a Claude Code session in the window that has its folder open, bringing that window to the front, or in a new window on the folder when none has it; a Codex session opens in the window that shows it or has its folder, or else in the last active window. Sessions run in the `claude` or `codex` command line are left out. |
+| See what waits for you | The badge on the Explorer icon counts unread sessions that are not hidden, on every machine, whatever the view filter. On Linux and macOS the same list is in the menu of the tray icon; a click opens a Claude Code session in the window that has its folder open, bringing that window to the front, or in a new window on the folder when none has it; a Codex session opens in the window that shows it or has its folder, or else in the last active window. Sessions run in the `claude` or `codex` command line are left out. |
 | Copy the id | "Copy Session ID". |
 
 ### Filter
@@ -214,9 +224,9 @@ at **Show Log**; the daemon's own log is `daemon.log` next to the socket.
 | `agentSessions.codex.openTarget` | `sidebar` | Open Codex sessions in the Codex side bar or in an editor `panel`. |
 | `agentSessions.showHidden` | `false` | Show hidden sessions in the tree. |
 | `agentSessions.autoConnectOnStartup` | `true` | Connect the local machine and machines marked `autoConnect` on startup. |
-| `agentSessions.notifications` | `true` | Announce a session that finished work and waits: a system notification on Linux with the tray helper, a VS Code message otherwise. More than three at once are summed up in one notification. |
+| `agentSessions.notifications` | `true` | Announce a session that finished work and waits: a system notification on Linux and macOS with the tray helper, a VS Code message without it or when the system does not show the notification. More than three at once are summed up in one notification. |
 | `agentSessions.ssh.path` | `ssh` | The ssh binary used for remote machines. |
-| `agentSessions.tray` | `true` | Show the icon in the system tray. Linux only, local windows only (not Remote-SSH). |
+| `agentSessions.tray` | `true` | Show the icon in the system tray on Linux and in the menu bar on macOS. Local windows only (not Remote-SSH). |
 
 Machines are kept in `machines.json` under the extension's global storage;
 the file can be edited by hand (for example to set `"autoConnect": true`).

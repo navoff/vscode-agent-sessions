@@ -41,27 +41,159 @@ test("attentionBadge counts sessions and is absent at zero", () => {
   assert.deepEqual(attentionBadge(3), { value: 3, tooltip: "3 sessions need attention" });
 });
 
-test("tracker notifies once per updatedAt and again after more activity", () => {
+/** A store and a tracker over the same marks; `listed` gives the store a machine's sessions and returns what waits. */
+function tracked() {
   const mem = new MemStore();
-  const tracker = new AttentionTracker(new SessionMarks(mem));
-  const a = row("local", s("a", { updatedAt: 100 }));
-  assert.deepEqual(tracker.toNotify([a]).map((r) => r.session.id), ["a"]);
-  assert.equal(mem.get("notified/local/claude:a"), 100);
-  assert.deepEqual(tracker.toNotify([a]), []);
-  const later = row("local", s("a", { updatedAt: 200 }));
-  assert.deepEqual(tracker.toNotify([later]).map((r) => r.session.id), ["a"]);
+  const marks = new SessionMarks(mem);
+  const store = new SessionStore(marks);
+  const tracker = new AttentionTracker(marks);
+  const listed = (machineId: string, ...sessions: SessionInfo[]): SessionRow[] => {
+    store.setMachineSessions(machineId, new Map(sessions.map((x) => [`${x.agent}:${x.id}`, x])));
+    return attentionRows(new Map(store.machineIds().map((id) => [id, store.rows(id)])), never);
+  };
+  const announced = (rows: SessionRow[]) => tracker.toNotify(rows).map((r) => `${r.machineId}/${r.session.id}`);
+  return { mem, store, tracker, listed, announced };
+}
+
+test("tracker announces a session once per updatedAt", () => {
+  const { mem, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100 }));
+  const waiting = listed("local", s("a", { updatedAt: 200 }));
+  assert.deepEqual(announced(waiting), ["local/a"]);
+  assert.equal(mem.get("notified/local/claude:a"), 200);
+  assert.deepEqual(announced(waiting), []);
+});
+
+test("tracker is quiet about more turns of a session not read since its notification", () => {
+  const { mem, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100 }));
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 200 }))), ["local/a"]);
+  // It works in a loop: at work again, done again, and nobody has looked.
+  assert.deepEqual(listed("local", s("a", { updatedAt: 250, status: "running" })), []);
+  for (const updatedAt of [300, 400, 500]) {
+    const waiting = listed("local", s("a", { updatedAt }));
+    assert.deepEqual(waiting.map((r) => r.session.id), ["a"], "it still waits: the badge and the tray count it");
+    assert.deepEqual(announced(waiting), []);
+  }
   assert.equal(mem.get("notified/local/claude:a"), 200);
 });
 
-test("tracker is quiet about a session marked unread by hand", () => {
-  const marks = new SessionMarks(new MemStore());
-  const store = new SessionStore(marks);
+test("tracker announces a session again once it was read and finished another turn", () => {
+  const { store, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100 }));
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 200 }))), ["local/a"]);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 300 }))), []);
+  store.markRead("local", s("a", { updatedAt: 300 }), 350);
+  assert.deepEqual(listed("local", s("a", { updatedAt: 300 })), []);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 400 }))), ["local/a"]);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 500 }))), [], "quiet again until the next read");
+  // Read at the very moment of the notification mark counts as read.
+  store.markRead("local", s("a", { updatedAt: 500 }), 400);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 600 }))), ["local/a"]);
+});
+
+test("a session watched while it works again is announced when it finishes", () => {
+  const { store, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100 }), s("b", { updatedAt: 100 }));
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 200 }), s("b", { updatedAt: 200 }))), ["local/a", "local/b"]);
+  // Both start again by themselves; a running session is not unread.
+  listed("local", s("a", { updatedAt: 300, status: "running" }), s("b", { updatedAt: 300, status: "running" }));
+  const [a, b] = store.rows("local");
+  assert.deepEqual([a.unread, b.unread], [false, false]);
+  assert.deepEqual([store.awaitsRead(a), store.awaitsRead(b)], [true, true]);
+  // The user looks at the tab of `a` only (see markViewedRead in extension.ts).
+  store.markRead("local", a.session, 350);
+  assert.equal(store.awaitsRead(store.rows("local")[0]), false);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 400 }), s("b", { updatedAt: 400 }))), ["local/a"]);
+});
+
+test("tracker is quiet about a session marked unread by hand, also after more turns, until it is read", () => {
+  const { store, listed, announced } = tracked();
   const a = s("a", { updatedAt: 100 });
-  store.setMachineSessions("local", new Map([["claude:a", a]]));
+  listed("local", a);
   store.markUnread("local", a);
   const rows = store.rows("local");
   assert.equal(rows[0].unread, true);
-  assert.deepEqual(new AttentionTracker(marks).toNotify(rows), []);
+  assert.deepEqual(announced(rows), []);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 200 }))), []);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 300 }))), []);
+  store.markRead("local", s("a", { updatedAt: 300 }), 350);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 400 }))), ["local/a"]);
+});
+
+test("a session the user sent a prompt to is announced again without being read here", () => {
+  // The session lives in the sidebar of its agent: no tab of it is ever seen, nobody clicks it in the list.
+  const { mem, store, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100, lastPromptAt: 50 }));
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 200, lastPromptAt: 50 }))), ["local/a"]);
+  // The user types the next prompt at 250; the turn it starts ends at 300.
+  assert.deepEqual(listed("local", s("a", { updatedAt: 260, lastPromptAt: 250, status: "running" })), []);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 300, lastPromptAt: 250 }))), ["local/a"]);
+  assert.equal(mem.get("notified/local/claude:a"), 300);
+  assert.equal(mem.get("seen/local/claude:a"), 100, "still not read here");
+  // A background task starts the turn after that: nothing new from the user since the notification.
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 400, lastPromptAt: 250 }))), []);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 500, lastPromptAt: 250 }))), []);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 600, lastPromptAt: 550 }))), ["local/a"]);
+  // Looking at it while it works is recorded all the same.
+  assert.equal(store.awaitsRead(store.rows("local")[0]), true);
+});
+
+test("a session that works in a loop after its only prompt stays quiet", () => {
+  const { listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100, lastPromptAt: 90 }));
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 200, lastPromptAt: 90 }))), ["local/a"]);
+  for (const updatedAt of [300, 400, 500]) assert.deepEqual(announced(listed("local", s("a", { updatedAt, lastPromptAt: 90 }))), []);
+  // A prompt that is the very record the notification was about is not one sent since.
+  const { listed: listed2, announced: announced2 } = tracked();
+  listed2("local", s("b", { updatedAt: 100 }));
+  assert.deepEqual(announced2(listed2("local", s("b", { updatedAt: 200, lastPromptAt: 200 }))), ["local/b"]);
+  assert.deepEqual(announced2(listed2("local", s("b", { updatedAt: 300, lastPromptAt: 200 }))), []);
+});
+
+test("a session marked unread by hand is announced after a turn the user started", () => {
+  const { store, listed, announced } = tracked();
+  const a = s("a", { updatedAt: 100, lastPromptAt: 50 });
+  listed("local", a);
+  store.markUnread("local", a);
+  assert.deepEqual(announced(store.rows("local")), []);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 200, lastPromptAt: 50 }))), [], "a background turn");
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 300, lastPromptAt: 250 }))), ["local/a"]);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 400, lastPromptAt: 250 }))), []);
+});
+
+test("without the time of the last prompt only reading releases a session", () => {
+  // An older daemon on the machine, an agent that does not tell, or a daemon that sends something else.
+  const { store, listed, announced } = tracked();
+  listed("box", s("a", { updatedAt: 100 }), s("b", { updatedAt: 100 }));
+  const odd = { lastPromptAt: "250" as unknown as number };
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 200 }), s("b", { updatedAt: 200, ...odd }))).sort(), ["box/a", "box/b"]);
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 300 }), s("b", { updatedAt: 300, ...odd }))), []);
+  store.markRead("box", s("a"), 350);
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 400 }), s("b", { updatedAt: 400, ...odd }))), ["box/a"]);
+});
+
+test("the prompt of a session on another machine counts whatever the clock here says", () => {
+  // The clock here is far behind the one of the machine: a read here is older than the notification.
+  const { store, listed, announced } = tracked();
+  listed("box", s("a", { updatedAt: 1000, lastPromptAt: 900 }));
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 2000, lastPromptAt: 900 }))), ["box/a"]);
+  store.markRead("box", s("a"), 30);
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 3000, lastPromptAt: 900 }))), []);
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 4000, lastPromptAt: 3500 }))), ["box/a"]);
+});
+
+test("reading a session of one machine does not release the session of the same id on another", () => {
+  const { store, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100 }));
+  listed("box", s("a", { updatedAt: 100 }));
+  listed("local", s("a", { updatedAt: 200 }));
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 200 }))).sort(), ["box/a", "local/a"]);
+  store.markRead("local", s("a", { updatedAt: 200 }), 250);
+  listed("local", s("a", { updatedAt: 300 }));
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 300 }))), ["local/a"]);
+  store.markRead("box", s("a", { updatedAt: 300 }), 350);
+  assert.deepEqual(announced(listed("box", s("a", { updatedAt: 400 }))), ["box/a"]);
 });
 
 test("tracker tells sessions of different machines apart", () => {
@@ -84,6 +216,28 @@ test("seedIfNeeded marks the current rows as announced once, without announcing"
   const c = row("local", s("c", { updatedAt: 300 }));
   assert.equal(tracker.seedIfNeeded([a, b, c]), false, "seeding happens once");
   assert.deepEqual(tracker.toNotify([a, b, c]).map((r) => r.session.id), ["c"]);
+});
+
+test("a session of the seeded backlog stays quiet until it is read", () => {
+  const { store, tracker, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100 }), s("b", { updatedAt: 100 }));
+  const backlog = listed("local", s("a", { updatedAt: 200 }), s("b", { updatedAt: 100 }));
+  assert.deepEqual(backlog.map((r) => r.session.id), ["a"]);
+  assert.equal(tracker.seedIfNeeded(backlog), true);
+  assert.deepEqual(announced(backlog), []);
+  // More turns of the backlog say nothing; a session that was read at the seeding does.
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 300 }), s("b", { updatedAt: 300 }))), ["local/b"]);
+  store.markRead("local", s("a", { updatedAt: 300 }), 350);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 400 }), s("b", { updatedAt: 300 }))), ["local/a"]);
+});
+
+test("a session of the seeded backlog is announced after a turn the user started", () => {
+  const { tracker, listed, announced } = tracked();
+  listed("local", s("a", { updatedAt: 100, lastPromptAt: 90 }));
+  const backlog = listed("local", s("a", { updatedAt: 200, lastPromptAt: 90 }));
+  assert.equal(tracker.seedIfNeeded(backlog), true);
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 300, lastPromptAt: 90 }))), [], "a background turn");
+  assert.deepEqual(announced(listed("local", s("a", { updatedAt: 400, lastPromptAt: 350 }))), ["local/a"]);
 });
 
 test("gainedAttention sees a new session or more activity, not a shrinking set", () => {

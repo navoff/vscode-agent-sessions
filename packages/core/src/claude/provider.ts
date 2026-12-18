@@ -7,7 +7,7 @@ import { normalizeFirstPrompt } from "../util/firstPrompt.js";
 import { isValidSessionId } from "../util/sessionId.js";
 import { normalizeSessionTitle } from "../util/sessionTitle.js";
 import { guardWatcher } from "../util/watch.js";
-import { indexSessionFiles, readLastMessage, type LastMessage } from "./activity.js";
+import { findHumanPromptBefore, indexSessionFiles, readTranscriptTail, type LastMessage } from "./activity.js";
 import { readPromptText } from "./firstPrompt.js";
 import { isProcessAlive, readClaudeRegistry } from "./registry.js";
 import { claudeProjectDirName, relocateTranscript } from "./relocate.js";
@@ -35,6 +35,8 @@ export interface ClaudeProviderOptions {
   renameSession?: RenameSession;
   isAlive?: (pid: number) => boolean;
   log?: (msg: string) => void;
+  /** The time; for tests. */
+  now?: () => number;
 }
 
 async function sdkListSessions(): Promise<SdkSessionInfo[]> {
@@ -80,8 +82,22 @@ interface PromptEntry {
 interface ActivityEntry {
   mtimeMs: number;
   size: number;
+  /** From where and how far the transcript was read, see readTranscriptTail. */
+  scannedFrom: number;
+  scannedTo: number;
   last: LastMessage | undefined;
+  /**
+   * When a human last sent a prompt: the latest one any read of the
+   * transcript found. Only the end of the file is read, and a long turn
+   * pushes its prompt out of it, so a read that finds none keeps the value.
+   */
+  promptAt: number | undefined;
+  /** Whether the prompt was looked for before `scannedFrom` already, see ClaudeProvider.activityOf. */
+  searchedBack: boolean;
 }
+
+/** A session that worked this long ago or later may still have a turn to announce. */
+const RECENT_MS = 3 * 24 * 60 * 60 * 1000;
 
 /**
  * The working directory of a session: the SDK's, unless the project folder
@@ -113,6 +129,7 @@ export class ClaudeProvider implements SessionProvider {
   private readonly renameSession: RenameSession;
   private readonly isAlive: (pid: number) => boolean;
   private readonly log: (msg: string) => void;
+  private readonly now: () => number;
   private readonly activity = new Map<string, ActivityEntry>();
   /** First prompts by transcript path; a prompt never changes, so each is read once. */
   private readonly prompts = new Map<string, PromptEntry>();
@@ -126,6 +143,7 @@ export class ClaudeProvider implements SessionProvider {
     this.renameSession = opts.renameSession ?? sdkRenameSession;
     this.isAlive = opts.isAlive ?? isProcessAlive;
     this.log = opts.log ?? (() => {});
+    this.now = opts.now ?? Date.now;
   }
 
   async snapshot(): Promise<SessionInfo[]> {
@@ -143,12 +161,15 @@ export class ClaudeProvider implements SessionProvider {
     const updated = new Map<string, number>();
     const entrypoints = new Map<string, string>();
     const prompts = new Map<string, string>();
+    const prompted = new Map<string, number>();
     const cwds = new Map<string, string>();
     for (const s of sessions) {
       const path = files.get(s.sessionId);
       if (!path) continue;
-      const last = await this.lastMessage(path);
+      const activity = await this.activityOf(path, registry.has(s.sessionId));
+      const last = activity?.last;
       if (last !== undefined) updated.set(s.sessionId, last.timestamp);
+      if (activity?.promptAt !== undefined) prompted.set(s.sessionId, activity.promptAt);
       if (last?.entrypoint) entrypoints.set(s.sessionId, last.entrypoint);
       const cwd = sessionCwd(path, s.cwd, [registry.get(s.sessionId)?.cwd, last?.cwd]);
       if (cwd) cwds.set(s.sessionId, cwd);
@@ -173,6 +194,8 @@ export class ClaudeProvider implements SessionProvider {
       };
       const firstPrompt = normalizeFirstPrompt(prompts.get(s.sessionId) ?? s.firstPrompt);
       if (firstPrompt) info.firstPrompt = firstPrompt;
+      const lastPromptAt = prompted.get(s.sessionId);
+      if (lastPromptAt !== undefined) info.lastPromptAt = lastPromptAt;
       if (live) info.live = { pid: live.pid, statusUpdatedAt: live.statusUpdatedAt };
       // A live process says who runs the session now; otherwise its last message says who ran it.
       const client = claudeClient(live?.entrypoint ?? entrypoints.get(s.sessionId));
@@ -270,14 +293,32 @@ export class ClaudeProvider implements SessionProvider {
     return text;
   }
 
-  private async lastMessage(path: string): Promise<LastMessage | undefined> {
+  /**
+   * The last message of a transcript and the last prompt of a human, read
+   * again only when the file changed. This process remembers a prompt from
+   * the moment it was written; of what was written before it started it
+   * sees the tail. So when the tail has no prompt, the transcript is
+   * searched back for one, once, and only for a session that may still
+   * announce a turn: one with a live process (`live`) or recent work.
+   */
+  private async activityOf(path: string, live: boolean): Promise<ActivityEntry | undefined> {
     try {
       const st = await stat(path);
-      const cached = this.activity.get(path);
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.last;
-      const last = await readLastMessage(path, st.size);
-      this.activity.set(path, { mtimeMs: st.mtimeMs, size: st.size, last });
-      return last;
+      let entry = this.activity.get(path);
+      if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
+        // A file shorter than what was read of it was written anew: only its tail is read.
+        const before = entry && entry.scannedTo <= st.size ? entry : undefined;
+        const tail = await readTranscriptTail(path, st.size, undefined, before?.scannedTo);
+        const known = entry?.promptAt;
+        const promptAt = known !== undefined && (tail.promptAt === undefined || known > tail.promptAt) ? known : tail.promptAt;
+        entry = { mtimeMs: st.mtimeMs, size: st.size, scannedFrom: before?.scannedFrom ?? tail.scannedFrom, scannedTo: tail.scannedTo, last: tail.last, promptAt, searchedBack: before?.searchedBack ?? false };
+        this.activity.set(path, entry);
+      }
+      if (entry.promptAt === undefined && !entry.searchedBack && (live || (entry.last !== undefined && this.now() - entry.last.timestamp < RECENT_MS))) {
+        entry.searchedBack = true;
+        entry.promptAt = await findHumanPromptBefore(path, entry.scannedFrom).catch(() => undefined);
+      }
+      return entry;
     } catch {
       return undefined;
     }

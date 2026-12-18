@@ -1,3 +1,4 @@
+import type { SessionInfo } from "@agent-sessions/core";
 import { markKey, type SessionMarks } from "./marks.js";
 import type { SessionRow } from "./sessionStore.js";
 
@@ -72,6 +73,17 @@ export function toastText(title: string, where: string): string {
 }
 
 /**
+ * Whether a human sent the session a prompt after it was announced at
+ * `notified`. Both are times of the session's own transcript, so the clocks
+ * of two machines do not meet here. False when the daemon or the agent does
+ * not tell the time of the last prompt.
+ */
+function promptedSince(session: SessionInfo, notified: number): boolean {
+  const at: unknown = session.lastPromptAt;
+  return typeof at === "number" && at > notified;
+}
+
+/**
  * Decides which waiting sessions to notify about. Every VS Code window sees
  * the same sessions; the `notified/` marks in globalState are a fast filter,
  * a claim file (see claimNotification) settles which window announces.
@@ -81,8 +93,9 @@ export class AttentionTracker {
 
   /**
    * Once per installation: records every session waiting now as announced, so
-   * that the first run with notifications does not announce the backlog.
-   * True when it did so.
+   * that the first run with notifications does not announce the backlog. As
+   * any announced session, one of the backlog stays quiet until the user
+   * attends to it. True when it did so.
    */
   seedIfNeeded(attention: readonly SessionRow[]): boolean {
     if (this.marks.isNotifySeeded()) return false;
@@ -91,13 +104,22 @@ export class AttentionTracker {
     return true;
   }
 
-  /** The rows of `attention` not yet announced at their current updatedAt; records them as announced. */
+  /**
+   * The rows of `attention` to announce; records them as announced. A session
+   * is announced once per updatedAt, and not again while the user has not
+   * attended to it since its last notification: it waits already, and a
+   * session that works in a loop would otherwise announce every turn it
+   * finishes. Attending is reading it here (the seen mark) or sending it a
+   * prompt, wherever it is shown: an agent view outside the editor area and
+   * a window on another machine do not mark it read.
+   */
   toNotify(attention: readonly SessionRow[]): SessionRow[] {
     const out: SessionRow[] = [];
     for (const r of attention) {
       const key = markKey(r.machineId, r.session);
       const last = this.marks.lastNotified(key);
       if (last !== undefined && last >= r.session.updatedAt) continue;
+      if (last !== undefined && this.marks.announcedUnseen(key) && !promptedSince(r.session, last)) continue;
       this.marks.setLastNotified(key, r.session.updatedAt);
       out.push(r);
     }
